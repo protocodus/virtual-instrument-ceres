@@ -1,4 +1,6 @@
 #include "ceres.hpp"
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <algorithm>
 #include <array>
@@ -20,17 +22,10 @@ constexpr double pi = 3.141592653589793238462643383279502884;
 // __builtin_ forms are the same IEEE operations, inlined whatever the
 // flags, so the results are bit for bit the same. MSVC has no builtins of
 // these names and inlines the std:: forms itself.
-#if defined(__GNUC__) || defined(__clang__)
-inline double inlineAbs(double x) { return __builtin_fabs(x); }
-inline double inlineCopysign(double x, double sign) { return __builtin_copysign(x, sign); }
-inline double inlineSqrt(double x) { return __builtin_sqrt(x); }
-inline bool inlineFinite(double x) { return __builtin_isfinite(x); }
-#else
-inline double inlineAbs(double x) { return std::abs(x); }
-inline double inlineCopysign(double x, double sign) { return std::copysign(x, sign); }
-inline double inlineSqrt(double x) { return std::sqrt(x); }
-inline bool inlineFinite(double x) { return std::isfinite(x); }
-#endif
+inline double inlineAbs(double x) { return protocodus::dsp::math::Abs(x); }
+inline double inlineCopysign(double x, double sign) { return protocodus::dsp::math::Copysign(x, sign); }
+inline double inlineSqrt(double x) { return protocodus::dsp::math::Sqrt(x); }
+inline bool inlineFinite(double x) { return protocodus::dsp::math::IsFinite(x); }
 #if defined(__GNUC__) || defined(__clang__)
 #define CERES_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define CERES_NOINLINE __attribute__((noinline))
@@ -55,9 +50,8 @@ inline bool inlineFinite(double x) { return std::isfinite(x); }
 // This replaces the Cephes rational's division; the large-argument identity
 // 1 - 2/(exp(2|x|)+1) stays out of line. The last double bits can differ from
 // the rational and std::tanh; the CPU parity drivers check float32 audio.
-CERES_NOINLINE double fastTanhLarge(double x, double ax) {
-    const double y=1-2/(std::exp(2*ax)+1);
-    return x<0 ? -y : y;
+CERES_NOINLINE double fastTanhLarge(double x, double) {
+    return protocodus::dsp::math::Tanh(x);
 }
 
 CERES_ALWAYS_INLINE double fastTanh(double x) {
@@ -126,42 +120,8 @@ CERES_ALWAYS_INLINE Lanes fastTanhLanes(Lanes x) {
     return y;
 }
 #endif
-// 2^x evaluation for filter cutoff factors: 32-entry double-double table
-// (exp2TabHi/Lo) on [0, 1) reduced by k = rint(32 * x), followed by a degree-6
-// polynomial on r in [-1/64, 1/64] under round-to-nearest. The callers pass
-// validated, finite cutoff exponents, well inside the normal double range;
-// this is not a general exp2 implementation for overflow or subnormals.
-// Builtins keep the rounding and fixed-size bit copy inline under the
-// Rack toolchain's -fno-builtin flag.
-constexpr double exp2TabHi[32] = {1.00000000000000000e+00, 1.02189714865411663e+00, 1.04427378242741379e+00, 1.06714040067682368e+00, 1.09050773266525768e+00, 1.11438674259589242e+00, 1.13878863475669156e+00, 1.16372485877757747e+00, 1.18920711500272103e+00, 1.21524735998046894e+00, 1.24185781207348404e+00, 1.26905095719173317e+00, 1.29683955465100964e+00, 1.32523664315974130e+00, 1.35425554693689268e+00, 1.38390988196383205e+00, 1.41421356237309515e+00, 1.44518080697704665e+00, 1.47682614593949931e+00, 1.50916442759342279e+00, 1.54221082540794074e+00, 1.57598084510788647e+00, 1.61049033194925429e+00, 1.64575547815396490e+00, 1.68179283050742900e+00, 1.71861929812247806e+00, 1.75625216037329949e+00, 1.79470907500310715e+00, 1.83400808640934243e+00, 1.87416763411030005e+00, 1.91520656139714740e+00, 1.95714412417540018e+00};
-constexpr double exp2TabLo[32] = {0.00000000000000000e+00, 2.40085662350966549e-17, 2.66838236996032277e-17, -1.66064015318499807e-17, -2.06097723615335870e-17, -4.19736207807476444e-17, 7.64855404992710924e-17, 6.26546847818661717e-17, 2.55795384873636067e-17, 9.60756758038859150e-17, -2.41126273923632419e-17, 1.24295843597149986e-17, 2.55769000738126065e-17, -3.57555112000371186e-17, 3.01241131426630106e-17, -2.43757964720678440e-17, -9.66729331345291323e-17, 4.96003212759161804e-17, -1.36667401190669412e-18, 9.01958235613757415e-17, 9.21162201465055090e-17, 5.47936172409614424e-17, 2.75242429137881693e-17, -9.12055430833845112e-18, 1.07855698233088047e-16, -2.35742996390691032e-17, 1.62235403284926386e-17, 2.91229237949761977e-17, 5.27471770778709338e-18, -5.66444278582811408e-17, -9.97280197254614873e-17, 7.64883698878772936e-18};
 CERES_ALWAYS_INLINE double fastExp2(double x) {
-    // rint(32x) by the round-to-nearest shifter: adding 1.5*2^52 leaves no
-    // fraction bits, so the sum rounds 32x to an integer exactly as rint
-    // does for |32x| < 2^51. Without SSE4.1 (the baseline x86-64 the Rack
-    // builds for) rint is a dozen instructions, under -fno-builtin a call.
-    constexpr double shifter = 0x1.8p52;
-    const double kf = (x * 32.0 + shifter) - shifter;
-    const std::int64_t k = static_cast<std::int64_t>(kf);
-    const double r = x - kf * 0.03125;
-    constexpr double c1 = 6.93147180559945309417e-01;
-    constexpr double c2 = 2.40226506959100710066e-01;
-    constexpr double c3 = 5.55041086648215799531e-02;
-    constexpr double c4 = 9.61812910762847723198e-03;
-    constexpr double c5 = 1.33335581464284434234e-03;
-    constexpr double c6 = 1.54035303933816099544e-04;
-    const double p = (((((c6 * r + c5) * r + c4) * r + c3) * r + c2) * r + c1) * r;
-    const std::size_t idx = static_cast<std::size_t>(k) & 31u;
-    const std::int64_t expBits = ((k >> 5) + 1023) << 52;
-    double scale;
-#if defined(__GNUC__) || defined(__clang__)
-    __builtin_memcpy(&scale, &expBits, sizeof(scale));
-#else
-    std::memcpy(&scale, &expBits, sizeof(scale));
-#endif
-    const double tHi = exp2TabHi[idx];
-    const double tLo = exp2TabLo[idx];
-    return (tHi + (tHi * p + tLo)) * scale;
+    return protocodus::dsp::math::Exp2(x);
 }
 // The filters' TPT prewarp, tan(pi*fc/fs), is evaluated whenever a cutoff
 // moves (every sample under envelope, SUB or glide). The argument is at most
@@ -169,12 +129,7 @@ CERES_ALWAYS_INLINE double fastExp2(double x) {
 // x + x^3 P(x^2)/Q(x^2): at most 1 ulp (2.2e-16 relative) against glibc over
 // 1e-7..0.22 pi, at about a third of glibc's instructions.
 CERES_ALWAYS_INLINE double prewarpTan(double x) {
-    const double z=x*x;
-    const double p=(-1.30936939181383777646e4*z+1.15351664838587416140e6)*z
-        -1.79565251976484877988e7;
-    const double q=(((z+1.36812963470692954678e4)*z-1.32089234440210967447e6)*z
-        +2.50083801823357915839e7)*z-5.38695755929454629881e7;
-    return x+x*z*(p/q);
+    return protocodus::dsp::math::Tan(x);
 }
 constexpr double filterCapacitance = 1.5e-9, filterFeedResistance = 4.7e6;
 constexpr double filterFrequencyFloor = 1/(2*pi*filterCapacitance*filterFeedResistance);
@@ -439,20 +394,7 @@ CERES_ALWAYS_INLINE double clamp(double x, double lo, double hi) { return std::m
 // the long double sin (glibc: 6.9e-16). The ring carrier keeps std::sin:
 // Ceres.ring_carrier_circuit_contracts recomputes it bit for bit.
 CERES_ALWAYS_INLINE double sinTurn(double p) {
-    const double r=4*p;
-    const int quarter=static_cast<int>(r+.5);
-    const double x=(r-quarter)*1.5707963267948966192313216916397514421;
-    const double z=x*x;
-    if (quarter&1) {
-        const double cosine=((((((-1.13585365213876817300e-11*z+2.08757008419747316778e-9)*z
-            -2.75573141792967388112e-7)*z+2.48015872888517045348e-5)*z
-            -1.38888888888730564116e-3)*z+4.16666666666665929218e-2)*z*z)-.5*z+1;
-        return (quarter&2) ? -cosine : cosine;
-    }
-    const double sine=((((((1.58962301576546568060e-10*z-2.50507477628578072866e-8)*z
-        +2.75573136213857245213e-6)*z-1.98412698295895385996e-4)*z
-        +8.33333333332211858878e-3)*z-1.66666666666666307295e-1)*z)*x+x;
-    return (quarter&2) ? -sine : sine;
+    return protocodus::dsp::math::SinTurns(p);
 }
 #if !defined(CERES_EMBEDDED_TARGET)
 double wrap(double x) { return x - std::floor(x); }

@@ -76,12 +76,15 @@ configure_file(Tools/build_identity.hpp.in generated/build_identity.hpp @ONLY)
 # Not `ceres`: Windows file names ignore case, so the Visual Studio generator
 # would write it and the plug-in's `Ceres` to one project file, which then
 # references itself. The file keeps the name the evidence scripts link.
+add_subdirectory(External/ProtocodusDSP)
+
 add_library(ceres_native STATIC Source/DSP/ceres.cpp)
 set_target_properties(ceres_native PROPERTIES OUTPUT_NAME ceres)
 add_library(ceres_embedded STATIC Source/DSP/ceres.cpp)
 target_compile_definitions(ceres_embedded PUBLIC CERES_EMBEDDED_TARGET=1)
 foreach(target ceres_native ceres_embedded)
   target_include_directories(${target} PUBLIC Source/DSP)
+  target_link_libraries(${target} PUBLIC Protocodus::DSP)
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4)
@@ -100,6 +103,7 @@ add_library(CeresDSP ALIAS ceres_native)
 if(NOT MSVC)
   add_library(CeresDSPCxx17 OBJECT Source/DSP/ceres.cpp)
   target_include_directories(CeresDSPCxx17 PRIVATE Source/DSP)
+  target_link_libraries(CeresDSPCxx17 PRIVATE Protocodus::DSP)
   target_compile_definitions(CeresDSPCxx17 PRIVATE CERES_EMBEDDED_TARGET=1)
   set_target_properties(CeresDSPCxx17 PROPERTIES
     CXX_STANDARD 17
