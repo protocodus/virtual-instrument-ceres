@@ -48,7 +48,8 @@ void phaseAndEnvelope(){
    moving.process();unchanged.process();const auto m=moving.modulationState(),u=unchanged.modulationState();
    near(m.ringEnvelope,u.ringEnvelope,0,"depth automation never changes or restarts ring EG");
    const double expected=std::max(.2,std::min(220.,30*std::exp2(m.ringDepth*m.ringEnvelope)));
-   near(m.ringFrequency,expected,0,"existing exponential map and .2..220Hz cap retained");
+   // Audio path uses ProtocodusDSP::math::Exp2 (within 2 ulp of std::exp2).
+   near(m.ringFrequency,expected,1e-13,"existing exponential map and .2..220Hz cap retained");
    near(m.ringCarrier,std::sin(2*pi*phase),2e-12,"free carrier phase follows integrated frequency, never resets");
    phase=std::fmod(phase+m.ringFrequency/fs,1.);
    if(i>=edge)maxStep=std::max(maxStep,std::abs(m.ringFrequency-previous));previous=m.ringFrequency;

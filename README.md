@@ -25,6 +25,11 @@ The CI-generated demos below play **eight of the circuit engine's 14 research pr
 
 ## Version history
 
+### 1.1.10 — 2026-12-07 — Ziggurat SUB noise source (`ProtocodusDSP v0.25.0`)
+
+- The noise generator now draws Ziggurat standard-normal variates (`GaussianOf`) instead of the earlier rational inverse-CDF approximation. Noise level, Gaussian distribution, and spectral density are unchanged, while the sample-by-sample noise realization differs from 1.1.9.
+- Saved unit seeds (including reference unit `20261017`), board tolerances, initial oscillator phases, the 249/125-tap decimators, and the 31-sample nominal latency are unchanged.
+
 ### 1.1.8 — 2026-11-10 — a new instance is the reference unit
 
 - A new plug-in instance opens as the one reference unit (seed 20261017, the README demos' unit) again, instead of drawing its own at random as 0.6.4 to 1.1.7 did. Two instances with identical settings saved different bytes, which the CLAP validator's state-reproducibility test rejects, and that kept the main build red from 29 October. A session saved by 0.6.4 to 1.1.7 still reopens as the unit it was saved with, and a program now sounds like its demo sample for sample. The centred controls `filter_attack_saturation`, `amp_attack_saturation` and `global_release` no longer move a float step on every save and restore, and their text reads back as the same value.

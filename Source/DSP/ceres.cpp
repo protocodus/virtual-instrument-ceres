@@ -1,13 +1,15 @@
 #include "ceres.hpp"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
+#include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <limits>
 #include <cstring>
 #if !defined(CERES_EMBEDDED_TARGET)
@@ -18,12 +20,18 @@
 namespace ceres {
 namespace {
 using protocodus::dsp::control::LinearRamp;
+using protocodus::dsp::filters::OtaSvf;
+using OtaNetwork = protocodus::dsp::filters::OtaSvfNetwork;
 using protocodus::dsp::math::Double2;
+using protocodus::dsp::math::GaussianOf;
 using protocodus::dsp::math::MulAdd;
 using protocodus::dsp::math::MulSub;
+using protocodus::dsp::math::Random;
+using protocodus::dsp::math::TanhEstrin;
 using protocodus::dsp::oscillators::EdgeLevel;
 using protocodus::dsp::oscillators::PolyBlamp;
 using protocodus::dsp::oscillators::PolyBlep;
+using protocodus::dsp::oversampling::IntegerFactorDecimator;
 constexpr double pi = protocodus::dsp::math::kPi;
 // The Rack's toolchain compiles this file with -fno-builtin against the
 // SDK's own libc++, where std::abs, std::isfinite, std::copysign and
@@ -53,93 +61,14 @@ inline bool inlineFinite(double x) { return protocodus::dsp::math::IsFinite(x); 
 #define CERES_UNLIKELY(x) (x)
 #endif
 
-// tanh is the engine's most frequent transcendental: the OTA filters solve
-// one per Newton iteration per stage, the WSC shaper one per sample and the
-// ring carrier's steering one per sample. For |x| < .625, evaluate
-// x + x^3 P(x^2), with a degree-10 polynomial in x^2 and Estrin grouping.
-// This replaces the Cephes rational's division; the large-argument identity
-// 1 - 2/(exp(2|x|)+1) stays out of line. The last double bits can differ from
-// the rational and std::tanh; the CPU parity drivers check float32 audio.
-CERES_NOINLINE double fastTanhLarge(double x, double) {
-    return protocodus::dsp::math::Tanh(x);
-}
-
-CERES_ALWAYS_INLINE double fastTanh(double x) {
-    const double ax=inlineAbs(x);
-    if (CERES_LIKELY(ax<.625)) {
-        const double s=x*x;
-        constexpr double t0 = -3.33333333333333148e-01;
-        constexpr double t1 = 1.33333333333261500e-01;
-        constexpr double t2 = -5.39682539613069168e-02;
-        constexpr double t3 = 2.18694882598293727e-02;
-        constexpr double t4 = -8.86322982774347123e-03;
-        constexpr double t5 = 3.59205896987225019e-03;
-        constexpr double t6 = -1.45530928769224970e-03;
-        constexpr double t7 = 5.87437278861239988e-04;
-        constexpr double t8 = -2.30776158678562397e-04;
-        constexpr double t9 = 7.95995556195767229e-05;
-        constexpr double t10 = -1.72448740671528368e-05;
-        const double s2 = s * s;
-        const double s4 = s2 * s2;
-        const double r = ((t0 + s * t1) + s2 * (t2 + s * t3))
-            + s4 * ((t4 + s * t5) + s2 * (t6 + s * t7))
-            + (s4 * s4) * ((t8 + s * t9) + s2 * t10);
-        return x+x*s*r;
-    }
-    return fastTanhLarge(x, ax);
-}
 #if defined(__GNUC__) || defined(__clang__)
 // Two boards' filters solved side by side in explicit Double2 lanes (the
-// Rack SDK does not auto-vectorise). Each lane performs the scalar code's
-// IEEE operations in its order, using MulAdd/MulSub so arm64 FMA contraction
-// matches the scalar code bit for bit; MSVC builds keep the scalar path.
+// Rack SDK does not auto-vectorise); ProtocodusDSP/Filters/OtaSvf.h handles
+// TanhEstrin and paired Newton iteration.
 #define CERES_FILTER_LANES 1
-// fastTanh in each lane: the same polynomial and grouping, and the same
-// out-of-line identity for a lane at or beyond .625.
-CERES_ALWAYS_INLINE Double2 fastTanhLanes(Double2 x) {
-    const Double2 ax = protocodus::dsp::math::Abs(x);
-    const Double2 s = x * x;
-    constexpr double t0 = -3.33333333333333148e-01;
-    constexpr double t1 = 1.33333333333261500e-01;
-    constexpr double t2 = -5.39682539613069168e-02;
-    constexpr double t3 = 2.18694882598293727e-02;
-    constexpr double t4 = -8.86322982774347123e-03;
-    constexpr double t5 = 3.59205896987225019e-03;
-    constexpr double t6 = -1.45530928769224970e-03;
-    constexpr double t7 = 5.87437278861239988e-04;
-    constexpr double t8 = -2.30776158678562397e-04;
-    constexpr double t9 = 7.95995556195767229e-05;
-    constexpr double t10 = -1.72448740671528368e-05;
-    const Double2 s2 = s * s;
-    const Double2 s4 = s2 * s2;
-    const Double2 p01 = MulAdd(Double2::Splat(t0), s, Double2::Splat(t1));
-    const Double2 p23 = MulAdd(Double2::Splat(t2), s, Double2::Splat(t3));
-    const Double2 p45 = MulAdd(Double2::Splat(t4), s, Double2::Splat(t5));
-    const Double2 p67 = MulAdd(Double2::Splat(t6), s, Double2::Splat(t7));
-    const Double2 p89 = MulAdd(Double2::Splat(t8), s, Double2::Splat(t9));
-    const Double2 p03 = MulAdd(p01, s2, p23);
-    const Double2 p47 = MulAdd(p45, s2, p67);
-    const Double2 p8a = MulAdd(p89, s2, Double2::Splat(t10));
-    const Double2 r = MulAdd(MulAdd(p03, s4, p47), s4 * s4, p8a);
-    Double2 y = MulAdd(x, x * s, r);
-    const bool small0 = ax[0] < .625, small1 = ax[1] < .625;
-    if (CERES_UNLIKELY(!(small0 & small1))) {
-        y = Double2::Of(small0 ? y[0] : fastTanhLarge(x[0], ax[0]),
-                        small1 ? y[1] : fastTanhLarge(x[1], ax[1]));
-    }
-    return y;
-}
 #endif
 CERES_ALWAYS_INLINE double fastExp2(double x) {
     return protocodus::dsp::math::Exp2(x);
-}
-// The filters' TPT prewarp, tan(pi*fc/fs), is evaluated whenever a cutoff
-// moves (every sample under envelope, SUB or glide). The argument is at most
-// .22 pi (prewarpKnee), inside Cephes tan.c's |x| <= pi/4 rational,
-// x + x^3 P(x^2)/Q(x^2): at most 1 ulp (2.2e-16 relative) against glibc over
-// 1e-7..0.22 pi, at about a third of glibc's instructions.
-CERES_ALWAYS_INLINE double prewarpTan(double x) {
-    return protocodus::dsp::math::Tan(x);
 }
 constexpr double filterCapacitance = 1.5e-9, filterFeedResistance = 4.7e6;
 constexpr double filterFrequencyFloor = 1/(2*pi*filterCapacitance*filterFeedResistance);
@@ -297,7 +226,7 @@ constexpr double ringCollectorSource=1/(1/2700.+1/40e3);
 constexpr double ringCollectorLoad=1/(1/ringCollectorSource+1/10e3);
 constexpr double ringWetCouplingTau=10e-6*(ringCollectorSource+10e3);
 constexpr double ringModulatorGain=ringSignalDivider*ringCollectorLoad/ringSignalDegeneration;
-double ringSteering(double volts) { return fastTanh(volts/(2*ringThermalVoltage)); }
+double ringSteering(double volts) { return TanhEstrin(volts/(2*ringThermalVoltage)); }
 // Volts at O1 per unit of the engine's voice bus. The M-board alignment sets
 // the sine at CP4 to 1Vpp (CS-60 manual p.38, VI.1), the engine's +/-1, so a
 // unit is .5V at CP4. VI.4 sets a CS-50 voice output O to "0.6V" (its figure
@@ -338,7 +267,7 @@ inline double ringSignalPair(double signal) {
         const double au=inlineAbs(u);
         double t, d;
         if (au<.625) {
-            t=fastTanh(u);
+            t=TanhEstrin(u);
             d=1-t*t;
         } else {
             const double m=protocodus::dsp::math::Expm1(-2*au);
@@ -396,13 +325,8 @@ double boardCutoff(double referenceHz, double alignedGm, double scale) {
     return filterFrequencyFloor+alignedGm*protocodus::dsp::math::Pow(gm/alignedGm,scale);
 }
 CERES_ALWAYS_INLINE double clamp(double x, double lo, double hi) { return std::max(lo, std::min(x, hi)); }
-// sin(2 pi p) for a phase p in [0,1): the PWM clock and the SUB sine each
-// take one per internal sample. Reduce the turn to its nearest quarter, then
-// the Cephes sin.c and cos.c kernels on |x| <= pi/4. The reduction is exact
-// in turns, where glibc's sin(2*pi*p) first rounds its argument: swept at
-// 1e-7 steps, this is within 7.3e-16 of glibc's result and within 1.7e-16 of
-// the long double sin (glibc: 6.9e-16). The ring carrier keeps std::sin:
-// Ceres.ring_carrier_circuit_contracts recomputes it bit for bit.
+// sin(2 pi p) for a phase p in [0,1): the PWM clock, the SUB sine and the
+// ring carrier use ProtocodusDSP::math::SinTurns / Sin.
 CERES_ALWAYS_INLINE double sinTurn(double p) {
     return protocodus::dsp::math::SinTurns(p);
 }
@@ -551,24 +475,29 @@ std::array<double,4> envelopeCoefficients(double fs, double attack, double decay
             protocodus::dsp::math::Exp(-protocodus::dsp::math::Log(1000.0)/(fs*release)),currentStep};
 }
 
-// Platform-independent integer PRNG. The shared noise source and initial free
-// oscillator phases reproduce bit-for-bit within a given floating-point build.
-struct Random {
-    std::uint64_t state;
-    explicit Random(std::uint64_t seed) : state(seed ? seed : 1) {}
-    std::uint64_t next() {
-        state += UINT64_C(0x9e3779b97f4a7c15);
-        auto z = state;
-        z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
-        return z ^ (z >> 31);
+// Platform-independent SplitMix64 generator via ProtocodusDSP::math::Random.
+// Inverting SplitMix64 at construction preserves the legacy internal state
+// sequence (`state = seed ? seed : 1`) and 53-bit uniform grid, so saved
+// session seeds, kFixedUnit 20261017, board tolerances, initial oscillator
+// phases, and Skip(n) remain bit-identical to 1.1.9.
+struct LegacyRandom {
+    static constexpr std::uint64_t invertSplitMix(std::uint64_t z) noexcept {
+        z ^= z >> 31;
+        z ^= z >> 62;
+        z *= UINT64_C(0x319642b2d24d8ec3);
+        z ^= z >> 27;
+        z ^= z >> 54;
+        z *= UINT64_C(0x96de1b173f119089);
+        z ^= z >> 30;
+        z ^= z >> 60;
+        return z;
     }
-    double unit() { return static_cast<double>(next() >> 11) * 0x1.0p-53; }
-    double bipolar() { return 2 * unit() - 1; }
-    // Move past n draws without producing them. The state advances by a
-    // fixed increment per draw, so a skipped stretch leaves the sequence
-    // exactly where the draws would have: the next value is unchanged.
-    void skip(std::uint64_t n) { state += n * UINT64_C(0x9e3779b97f4a7c15); }
+    Random rng;
+    explicit LegacyRandom(std::uint64_t seed) noexcept : rng(invertSplitMix(seed ? seed : 1)) {}
+    std::uint64_t Next() noexcept { return rng.Next(); }
+    double Uniform() noexcept { return static_cast<double>(rng.Next() >> 11) * 0x1.0p-53; }
+    double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
+    void Skip(std::uint64_t n) noexcept { rng.Skip(n); }
 };
 
 // Board-to-board tolerance: what the four M boards keep after Yamaha's own
@@ -733,24 +662,24 @@ struct BoardTolerance {
     std::array<double,4> filterCoefficients{}, ampCoefficients{};
     // trims keeps the first stream's order, so a seed keeps the boards it
     // had; everything added since draws from more, in this order.
-    void draw(Random& trims, Random& more) {
-        const double low=boardTrimCents*trims.bipolar();
-        for (auto& cents : transposeCents) cents=boardTrimCents*trims.bipolar();
+    void draw(LegacyRandom& trims, LegacyRandom& more) {
+        const double low=boardTrimCents*trims.Bipolar();
+        for (auto& cents : transposeCents) cents=boardTrimCents*trims.Bipolar();
         const double r=fastExp2((low-transposeCents[3])/1200);
         offsetRatio=(r-1)/(boardScaleKeyRatio-r);
-        hpOctaves=boardFilterRankOctaves*trims.bipolar();
-        lpOctaves=boardFilterRankOctaves*trims.bipolar();
-        filterEnvelopeError=boardFilterEnvelopeBand*trims.bipolar();
-        ampPeakError=boardAmpPeakBand*trims.bipolar();
-        const double thermalLow=boardThermalLowCents*more.bipolar();
-        thermalHighCents=boardThermalHighCents*more.bipolar();
+        hpOctaves=boardFilterRankOctaves*trims.Bipolar();
+        lpOctaves=boardFilterRankOctaves*trims.Bipolar();
+        filterEnvelopeError=boardFilterEnvelopeBand*trims.Bipolar();
+        ampPeakError=boardAmpPeakBand*trims.Bipolar();
+        const double thermalLow=boardThermalLowCents*more.Bipolar();
+        thermalHighCents=boardThermalHighCents*more.Bipolar();
         const double q=fastExp2((thermalLow-thermalHighCents)/1200);
         thermalOffsetRatio=(q-1)/(boardThermalKeyRatio-q);
-        for (auto& error : filterTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.bipolar());
-        for (auto& error : ampTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.bipolar());
-        ampFloorError=boardAmpFloorBand*more.bipolar();
-        sineError=boardSineBand*more.bipolar();
-        filteredError=boardFilteredBand*more.bipolar();
+        for (auto& error : filterTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.Bipolar());
+        for (auto& error : ampTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.Bipolar());
+        ampFloorError=boardAmpFloorBand*more.Bipolar();
+        sineError=boardSineBand*more.Bipolar();
+        filteredError=boardFilteredBand*more.Bipolar();
     }
     // octave: TRANSPOSE (-2..1); normalHz: the board's ideal NORMAL-position
     // frequency for its key voltage (key, PITCH and bend; not vibrato).
@@ -812,404 +741,24 @@ struct BoardTolerance {
 // CS-50 M-board schematic: C=1.5nF; each 4.7Mohm resistor bypasses its
 // variable-gm block, feeding the next integrator INPUT. It is not a capacitor
 // bleed resistor. This linear input-current path sets a 22.58 Hz integrator-rate floor.
-// The frequency argument denotes total small-signal integrator frequency, so gm is
-// the requested total conductance minus 1/R, constrained nonnegative.
-// The service manual
-// specifies Q=.5 at VQ=10V and Q=5 at VQ=0V (SM1 printed p.19; pin 6 sets
-// the standing Q current that gives Q=5 at 0V). Guide printed p.33 draws the
-// Q path as a variable-gm block (gm=K*Icont) between BP and FB, so damping is
-// proportional to its control current. The sheet does not say whether the
-// VQ-to-Icont converter is linear or exponential. Damping is EXPONENTIAL in
-// VQ through the printed endpoints, d=.2*10^(VQ/10): chosen by ear
-// 2026-10-20 (listening test 2026-10-20-vcf-q-law, B), the converter law the
-// cutoff input has, against the linear d=.2+.18*VQ shipped before. The
-// endpoints are printed; the path between them is that choice, not a
-// measurement. Yamaha's own variable-gm cell of the period (JP S59-49726 B2,
-// priority 1976-01-12, figs. 5-6) used a linear V-to-I amplifier instead,
-// sibling practice that does not identify the IG00156's converter. See
-// Docs/research/vcf-authenticity-2026-10-20.md.
-// HP and LP have independent Q trims: the nominal endpoints are anchored at
-// their usual source loads (HP three mixer branches, LP one). Changing a
-// waveform gate changes the source load, not the Q transistor conductance.
-// The passive network depends on rate and mixer gates, not on a voice's
-// capacitor charge or instantaneous cutoff. Share its exact coefficients
-// across the boards; configure() never touches a filter's electrical state.
-struct OtaNetwork {
-    double fs=0, conductance=0, referenceConductance=0, ratio=0;
-    double qBlend=0, sourceBlend=0, divisor=0, linear=0, sourceInput=0;
-    double resonance=0, damping=0, qBand=0, effectiveDamping=0;
-    bool resonanceReady=false;
-    void configure(double rate, double sourceConductance=1/150e3,
-                   double referenceSourceConductance=1/150e3) {
-        fs=rate;
-        constexpr double feedbackCapacitance=180e-12, sourceCapacitance=1e-6;
-        conductance=sourceConductance+1/33e3+1/1.2e6;
-        referenceConductance=referenceSourceConductance+1/33e3+1/1.2e6;
-        ratio=sourceConductance/conductance;
-        qBlend=conductance/(conductance+2*fs*feedbackCapacitance);
-        sourceBlend=sourceConductance/(sourceConductance+2*fs*sourceCapacitance);
-        divisor=1-qBlend*ratio*sourceBlend;
-        linear=1/(2*fs*filterCapacitance*filterFeedResistance);
-        sourceInput=conductance/(sourceConductance+2*fs*sourceCapacitance);
-        resonanceReady=false;
-    }
-    void setResonance(double value) {
-        if (resonanceReady && value==resonance) return;
-        // resonance r is 1-VQ/10, so d=.2*10^(VQ/10)=2*10^-r.
-        damping=2*protocodus::dsp::math::Exp10(-clamp(value,0,1))*referenceConductance/conductance;
-        qBand=qBlend*(2-damping-2*ratio*sourceBlend)/divisor;
-        effectiveDamping=(2*(1-qBlend)+qBlend*damping)/divisor;
-        resonance=value;
-        resonanceReady=true;
-    }
-};
-
-struct OtaSvf {
-    double sb = 0, sl = 0, sz = 0, sy = 0, previousB = 0;
-    // tanh(previousB), kept from the previous sample's final evaluation so
-    // the Newton warm start does not recompute it: same argument, same bits.
-    double previousTanhB = 0;
-    bool previousTanhReady = true;
-    double cachedCutoff=0, cachedRate=0, cachedDamping=0, cachedG=0, cachedNonlinear=0;
-    double cachedDecramp=0;
-    double process(double sourceVoltage, double frequency, double resonance,
-                   double fs, bool highPass, double sourceConductance = 1/150e3,
-                   double referenceSourceConductance = 1/150e3) {
-        OtaNetwork network;
-        network.configure(fs,sourceConductance,referenceSourceConductance);
-        network.setResonance(resonance);
-        return process(sourceVoltage,frequency,highPass,network);
-    }
-    // The source terms both capacitor nodes contribute this sample.
-    CERES_ALWAYS_INLINE void begin(double sourceVoltage, const OtaNetwork& network,
-                                   double& input, double& qConstant) const {
-        const double ratio=network.ratio, qBlend=network.qBlend;
-        const double sourceBlend=network.sourceBlend, divisor=network.divisor;
-        // X is the physical Thevenin source voltage, in the SAME OTA voltage
-        // unit at both stages. Canonical u=2*Gs*X/D0 is a local algebraic
-        // coordinate, not a separate per-stage signal normalization.
-        input=2*ratio*sourceVoltage;
-        // Eliminate both linear capacitor nodes simultaneously. The remaining
-        // OTA equation has positive derivative because effectiveDamping>0.
-        qConstant=((1-qBlend)*sz+
-            qBlend*(1-sourceBlend)*(input-ratio*sy))/divisor;
-    }
-    // Above the floor: the OTA's gain beyond its feed resistor, and tanh of
-    // the Newton warm start.
-    //
-    // Trapezoidal integration bends the frequency axis: the prewarp puts the
-    // cutoff where it belongs, but a 12dB/oct skirt still falls to nothing at
-    // fs/2, and tan() cannot place a cutoff near or above fs/2 at all. Until
-    // 1.1.7 the cutoff stopped at .22 fs (10.6kHz at 48kHz, 1x) and the skirt
-    // was left bent: against this same network run at 768kHz, a 6kHz low pass
-    // at 48kHz read -1.4dB at 10kHz, -3.2dB at 12.5kHz and -8.4dB at 16kHz,
-    // and the open filter (20kHz) reached -3dB at 7.2kHz instead of 11.8kHz.
-    // Two corrections, both exact in the limit fc/fs -> 0:
-    //  - Above prewarpKnee the integrator gain continues in proportion to
-    //    the cutoff, to prewarpCeiling: it stays finite and monotone, and the
-    //    audible band below the cutoff keeps opening as the circuit's does.
-    //  - The low-pass output is l - decramp*h. The high-pass node carries the
-    //    skirt the warped low-pass node lost: with t=pi*fc/fs, matching the
-    //    circuit's asymptote needs t^2*(1/x^2 - cot(x)^2) at x=pi*f/fs, which
-    //    is t^2*2/3 for f well under fs/2. The law below is that term with
-    //    its roll-off towards high cutoff and damping d, FITTED by least
-    //    squares to the 768kHz responses of this network (cutoff 300Hz..42kHz,
-    //    resonance 0..1, 44.1 and 48kHz, to 16kHz, bands within 36dB of the
-    //    passband): .69 t^2/(1+.63 d^2 t^2+.18 t^4). The constants are
-    //    numerical, not circuit values. Residual at 48kHz, 1x: within 1.1dB
-    //    to 12.5kHz and 1.3dB at 16kHz for cutoffs to 8kHz. A cutoff above
-    //    10kHz at high resonance stays rough, to +2.6dB at 12.5kHz and -6dB
-    //    at 16kHz: a peak near fs/2 that no 1x response can place.
-    // Tests/FilterRateTests.cpp holds the 1x response to the reference.
-    static constexpr double prewarpKnee=.22, prewarpCeiling=.88;
-    CERES_ALWAYS_INLINE double nonlinearGain(double frequency, const OtaNetwork& network) {
-        const double cutoff = std::min(frequency, prewarpCeiling * network.fs);
-        if (cutoff!=cachedCutoff || network.fs!=cachedRate || network.damping!=cachedDamping) {
-            // Exact input equality only: moving cutoff CVs retain the same
-            // capacitor TPT prewarp, with no control-rate approximation.
-            const double knee = prewarpKnee * network.fs;
-            cachedG=cutoff<=knee ? prewarpTan(pi * cutoff / network.fs)
-                : prewarpTan(pi * prewarpKnee) * (cutoff / knee);
-            cachedNonlinear=std::max(0.0,cachedG-network.linear);
-            const double t = pi * cutoff / network.fs, t2 = t*t;
-            cachedDecramp=.69*t2/(1+.63*network.damping*network.damping*t2+.18*t2*t2);
-            cachedCutoff=cutoff;
-            cachedRate=network.fs;
-            cachedDamping=network.damping;
-        }
-        if (!previousTanhReady) {
-            previousTanhB = fastTanh(previousB);
-            previousTanhReady = true;
-        }
-        return cachedNonlinear;
-    }
-    // tanh(b) is the last evaluation carried along its tangent over that
-    // final sub-ulp step; only an unconverged loop recomputes it.
-    CERES_ALWAYS_INLINE double settledLow(double b, double tanhArgument, double tanhValue,
-                                          double nonlinear, double linear) {
-        const double step = b - tanhArgument;
-        const double tanhB = inlineAbs(step) < 1e-9
-            ? tanhValue + (1 - tanhValue*tanhValue)*step : fastTanh(b);
-        previousTanhB = tanhB;
-        return sl + nonlinear*tanhB + linear*b;
-    }
-    CERES_ALWAYS_INLINE double end(double b, double l, double input, double qConstant,
-                                   bool highPass, double decramp, const OtaNetwork& network) {
-        const double sourceBlend=network.sourceBlend;
-        const double z = qConstant+network.qBand*b;
-        const double h = z - 2*b - l;
-        // Expand sourceBlend/ratio analytically so tiny positive diagnostic
-        // conductances cannot overflow at the intermediate input/ratio.
-        const double y=(1-sourceBlend)*sy+sourceBlend*(-z+2*b)+network.sourceInput*input;
-        sb = 2 * b - sb;
-        sl = 2 * l - sl;
-        sz = 2 * z - sz;
-        sy = 2 * y - sy;
-        previousB = b;
-        return highPass ? h : l - decramp*h;
-    }
-    // Newton on b from the given iteration (0 starts from the warm start's
-    // tanh), keeping the last tanh(b) evaluated and its argument.
-    CERES_ALWAYS_INLINE void solve(int iteration, double& b, double& tanhArgument, double& tanhValue,
-                                   double nonlinear, double qConstant, double effectiveDamping,
-                                   double linear) const {
-        for (; iteration < 7; ++iteration) {
-            const double tb = iteration == 0 ? previousTanhB : fastTanh(b);
-            tanhArgument = b; tanhValue = tb;
-            const double lIter = sl + nonlinear*tb + linear*b;
-            const double h = qConstant - effectiveDamping * b - lIter;
-            const double th = fastTanh(h);
-            const double residual = b - sb - nonlinear*th - linear*h;
-            const double dl = nonlinear*(1-tb*tb) + linear;
-            const double derivative = 1 + (nonlinear*(1-th*th)+linear)*(effectiveDamping+dl);
-            const double delta = residual / derivative;
-            b -= delta;
-            // Newton converges quadratically, so once a step is under 1e-9
-            // the error left in b is of order its square, under b's ulp. The
-            // earlier 1e-12 bought a further pair of tanh evaluations about a
-            // third of the time (2.34 to 2.02 iterations per solve, measured
-            // on the factory presets) and no change at the float output.
-            if (inlineAbs(delta) < 1e-9) return;
-        }
-        b = solveBracketed(b,nonlinear,qConstant,effectiveDamping,linear);
-        tanhArgument = b; tanhValue = fastTanh(b);
-    }
-    // Newton's own steps settle every solve while the integrator gain stays
-    // near 1. Past about 1.3 (a cutoff above .35 fs) a stage driven deep into
-    // both tanh knees can send them back and forth across the root: with the
-    // ceiling at .88 fs, 0.4% of the solves of randomised patches at full
-    // drive and resonance were still open after seven steps (none at ordinary
-    // high-pass settings, open low pass and full drive included). The
-    // residual rises at least one for one with b, so the root lies within
-    // |residual| of any b: keep Newton's step where it lands inside that
-    // bracket and is under half the step before, and halve the bracket
-    // where it is not, so each step is at most half the last.
-    CERES_NOINLINE double solveBracketed(double b, double nonlinear, double qConstant,
-                                         double effectiveDamping, double linear) const {
-        const auto evaluate = [&](double x, double& derivative) {
-            const double tx = fastTanh(x);
-            const double h = qConstant - effectiveDamping*x - (sl + nonlinear*tx + linear*x);
-            const double th = fastTanh(h);
-            derivative = 1 + (nonlinear*(1-th*th)+linear)*(effectiveDamping+nonlinear*(1-tx*tx)+linear);
-            return x - sb - nonlinear*th - linear*h;
-        };
-        double derivative;
-        double residual = evaluate(b,derivative);
-        double low = residual > 0 ? b - residual : b, high = residual > 0 ? b : b - residual;
-        double delta = high - low;
-        for (int iteration = 0; iteration < 64; ++iteration) {
-            const double newton = residual/derivative;
-            double next = b - newton;
-            if (!(next > low && next < high) || inlineAbs(2*newton) > inlineAbs(delta))
-                next = .5*(low+high);
-            delta = next - b;
-            b = next;
-            if (inlineAbs(delta) < 1e-9) break;
-            residual = evaluate(b,derivative);
-            (residual > 0 ? high : low) = b;
-        }
-        return b;
-    }
-    CERES_ALWAYS_INLINE double process(double sourceVoltage, double frequency, bool highPass, const OtaNetwork& network) {
-        double input, qConstant;
-        begin(sourceVoltage,network,input,qConstant);
-        const double effectiveDamping=network.effectiveDamping;
-        const double linear = network.linear;
-        double b = previousB;
-        double l = 0, decramp = 0;
-        if (frequency <= filterFrequencyFloor) {
-            const double dl = linear;
-            const double derivative = 1 + linear * (effectiveDamping + dl);
-            for (int iteration = 0; iteration < 7; ++iteration) {
-                const double lIter = sl + linear * b;
-                const double h = qConstant - effectiveDamping * b - lIter;
-                const double residual = b - sb - linear * h;
-                const double delta = residual / derivative;
-                b -= delta;
-                if (inlineAbs(delta) < 1e-9) break;
-            }
-            l = sl + linear * b;
-            previousTanhReady = false;
-        } else {
-            const double nonlinear = nonlinearGain(frequency,network);
-            decramp = cachedDecramp;
-            // The last tanh(b) the iterations evaluated, and its argument.
-            double tanhArgument = previousB, tanhValue = previousTanhB;
-            solve(0,b,tanhArgument,tanhValue,nonlinear,qConstant,effectiveDamping,linear);
-            l = settledLow(b,tanhArgument,tanhValue,nonlinear,linear);
-        }
-        return end(b,l,input,qConstant,highPass,decramp,network);
-    }
-#if defined(CERES_FILTER_LANES)
-    // Two boards' filters on the same network, each exactly as process()
-    // would solve it: both lanes iterate together until either converges
-    // (both, most often), and the other then finishes in solve() from the
-    // same iteration. A board at the floor takes the scalar path.
-    struct PairSolve {
-        OtaSvf *first, *second;
-        double firstNonlinear, secondNonlinear;
-        Double2 input, nonlinear, decramp, qConstant, sl, sb, sz, sy, b, tb, tanhArgument, tanhValue;
-        bool converged0, converged1;
-        int iteration;
-        bool running;
-    };
-    // begin(), settledLow() and end() in lanes too: the same operations in
-    // the same order on each lane, with only the rare unconverged tanh(b)
-    // left to fastTanh() per lane.
-    static CERES_ALWAYS_INLINE void beginPair(PairSolve& p, OtaSvf& first, OtaSvf& second,
-            double firstSource, double secondSource, double firstFrequency, double secondFrequency,
-            const OtaNetwork& network) {
-        p.first=&first; p.second=&second;
-        const double ratio=network.ratio, qBlend=network.qBlend;
-        const double sourceBlend=network.sourceBlend, divisor=network.divisor;
-        p.sz = Double2::Of(first.sz, second.sz); p.sy = Double2::Of(first.sy, second.sy);
-        p.input = Double2::Splat(2*ratio) * Double2::Of(firstSource, secondSource);
-        p.qConstant = MulAdd(Double2::Splat(1-qBlend) * p.sz,
-                             Double2::Splat(qBlend*(1-sourceBlend)),
-                             MulSub(p.input, Double2::Splat(ratio), p.sy)) / Double2::Splat(divisor);
-        p.firstNonlinear = first.nonlinearGain(firstFrequency,network);
-        p.secondNonlinear = second.nonlinearGain(secondFrequency,network);
-        p.nonlinear = Double2::Of(p.firstNonlinear, p.secondNonlinear);
-        p.decramp = Double2::Of(first.cachedDecramp, second.cachedDecramp);
-        p.sl = Double2::Of(first.sl, second.sl); p.sb = Double2::Of(first.sb, second.sb);
-        p.tb = Double2::Of(first.previousTanhB, second.previousTanhB);
-        p.b = Double2::Of(first.previousB, second.previousB);
-        p.converged0 = false; p.converged1 = false;
-        p.iteration = 0; p.running = true;
-    }
-    // One Newton iteration of both lanes; running stops where processPair()
-    // used to leave its loop.
-    static CERES_ALWAYS_INLINE void stepPair(PairSolve& p, double effectiveDamping, double linear) {
-        const Double2 vLinear = Double2::Splat(linear);
-        const Double2 vDamping = Double2::Splat(effectiveDamping);
-        const Double2 vOne = Double2::Splat(1.0);
-        p.tanhArgument = p.b; p.tanhValue = p.tb;
-        const Double2 lIter = MulAdd(MulAdd(p.sl, p.nonlinear, p.tb), vLinear, p.b);
-        const Double2 h = MulSub(p.qConstant, vDamping, p.b) - lIter;
-        const Double2 th = fastTanhLanes(h);
-        const Double2 residual = MulSub(MulSub(p.b - p.sb, p.nonlinear, th), vLinear, h);
-        const Double2 dl = MulAdd(vLinear, p.nonlinear, MulSub(vOne, p.tb, p.tb));
-        const Double2 derivative = MulAdd(vOne, MulAdd(vLinear, p.nonlinear, MulSub(vOne, th, th)), vDamping + dl);
-        const Double2 delta = residual / derivative;
-        p.b -= delta;
-        ++p.iteration;
-        const Double2 absDelta = protocodus::dsp::math::Abs(delta);
-        p.converged0 = absDelta[0] < 1e-9;
-        p.converged1 = absDelta[1] < 1e-9;
-        if ((p.converged0 | p.converged1) || p.iteration == 7) p.running = false;
-        else p.tb = fastTanhLanes(p.b);
-    }
-    // The first lane to converge stops; the other carries on alone.
-    static CERES_ALWAYS_INLINE void endPair(PairSolve& p, bool highPass, const OtaNetwork& network,
-                                            double& firstOut, double& secondOut) {
-        const double effectiveDamping=network.effectiveDamping, linear=network.linear;
-        OtaSvf& first=*p.first; OtaSvf& second=*p.second;
-        Double2 b = p.b, tanhArgument = p.tanhArgument, tanhValue = p.tanhValue;
-        if (!p.converged0) {
-            double lane = b[0], argument = tanhArgument[0], value = tanhValue[0];
-            first.solve(p.iteration,lane,argument,value,p.firstNonlinear,p.qConstant[0],effectiveDamping,linear);
-            b = Double2::Of(lane, b[1]);
-            tanhArgument = Double2::Of(argument, tanhArgument[1]);
-            tanhValue = Double2::Of(value, tanhValue[1]);
-        }
-        if (!p.converged1) {
-            double lane = b[1], argument = tanhArgument[1], value = tanhValue[1];
-            second.solve(p.iteration,lane,argument,value,p.secondNonlinear,p.qConstant[1],effectiveDamping,linear);
-            b = Double2::Of(b[0], lane);
-            tanhArgument = Double2::Of(tanhArgument[0], argument);
-            tanhValue = Double2::Of(tanhValue[0], value);
-        }
-        // settledLow()
-        const Double2 step = b - tanhArgument;
-        Double2 tanhB = MulAdd(tanhValue, MulSub(Double2::Splat(1.0), tanhValue, tanhValue), step);
-        const Double2 absStep = protocodus::dsp::math::Abs(step);
-        const bool near0 = absStep[0] < 1e-9, near1 = absStep[1] < 1e-9;
-        if (CERES_UNLIKELY(!(near0 & near1))) {
-            tanhB = Double2::Of(near0 ? tanhB[0] : fastTanh(b[0]),
-                                near1 ? tanhB[1] : fastTanh(b[1]));
-        }
-        first.previousTanhB = tanhB[0]; second.previousTanhB = tanhB[1];
-        const Double2 vLinear = Double2::Splat(linear);
-        const Double2 l = MulAdd(MulAdd(p.sl, p.nonlinear, tanhB), vLinear, b);
-        // end()
-        const double sourceBlend=network.sourceBlend;
-        const Double2 z = MulAdd(p.qConstant, Double2::Splat(network.qBand), b);
-        const Double2 vTwo = Double2::Splat(2.0);
-        const Double2 h = MulSub(z, vTwo, b) - l;
-        const Double2 y = MulAdd(
-            MulAdd(Double2::Splat(1-sourceBlend) * p.sy,
-                   Double2::Splat(sourceBlend), MulAdd(-z, vTwo, b)),
-            Double2::Splat(network.sourceInput), p.input);
-        const Double2 sb = vTwo * b - p.sb;
-        const Double2 sl = vTwo * l - p.sl;
-        const Double2 sz = vTwo * z - p.sz;
-        const Double2 sy = vTwo * y - p.sy;
-        first.sb = sb[0]; second.sb = sb[1];
-        first.sl = sl[0]; second.sl = sl[1];
-        first.sz = sz[0]; second.sz = sz[1];
-        first.sy = sy[0]; second.sy = sy[1];
-        first.previousB = b[0]; second.previousB = b[1];
-        const Double2 out = highPass ? h : MulSub(l, p.decramp, h);
-        firstOut = out[0]; secondOut = out[1];
-    }
-    static CERES_ALWAYS_INLINE void processPair(OtaSvf& first, OtaSvf& second,
-            double firstSource, double secondSource, double firstFrequency, double secondFrequency,
-            bool highPass, const OtaNetwork& network, double& firstOut, double& secondOut) {
-        if (firstFrequency <= filterFrequencyFloor || secondFrequency <= filterFrequencyFloor) {
-            firstOut = first.process(firstSource,firstFrequency,highPass,network);
-            secondOut = second.process(secondSource,secondFrequency,highPass,network);
-            return;
-        }
-        PairSolve p;
-        beginPair(p,first,second,firstSource,secondSource,firstFrequency,secondFrequency,network);
-        do stepPair(p,network.effectiveDamping,network.linear); while (p.running);
-        endPair(p,highPass,network,firstOut,secondOut);
-    }
-    // Four boards as two pairs, each pair exactly as processPair() solves it.
-    // Their iterations interleave in one loop: the pairs' Newton chains are
-    // independent, so each fills the other's latency (the tanh polynomials
-    // and the division are serial within a chain).
-    static CERES_ALWAYS_INLINE void processQuad(OtaSvf* const filter[4], const double* source,
-            const double* frequency, bool highPass, const OtaNetwork& network, double* out) {
-        if (frequency[0] <= filterFrequencyFloor || frequency[1] <= filterFrequencyFloor ||
-            frequency[2] <= filterFrequencyFloor || frequency[3] <= filterFrequencyFloor) {
-            processPair(*filter[0],*filter[1],source[0],source[1],frequency[0],frequency[1],highPass,network,out[0],out[1]);
-            processPair(*filter[2],*filter[3],source[2],source[3],frequency[2],frequency[3],highPass,network,out[2],out[3]);
-            return;
-        }
-        PairSolve x, y;
-        beginPair(x,*filter[0],*filter[1],source[0],source[1],frequency[0],frequency[1],network);
-        beginPair(y,*filter[2],*filter[3],source[2],source[3],frequency[2],frequency[3],network);
-        const double effectiveDamping=network.effectiveDamping, linear=network.linear;
-        do {
-            if (x.running) stepPair(x,effectiveDamping,linear);
-            if (y.running) stepPair(y,effectiveDamping,linear);
-        } while (x.running || y.running);
-        endPair(x,highPass,network,out[0],out[1]);
-        endPair(y,highPass,network,out[2],out[3]);
-    }
-#endif
-};
+// OtaNetwork and OtaSvf come from ProtocodusDSP/Filters/OtaSvf.h (after
+// Yamaha's IG00156 differential-pair SVF and CS-50/CS-60 M-board network).
+// Provenance and modeling choices carried by OtaSvfNetwork / OtaSvf:
+// - Q endpoints (SM1 p.19: Q=0.5 at VQ=10V, Q=5 at VQ=0V; Guide p.33: variable-gm
+//   Q block between BP and FB). Because the IG00156 VQ-to-Icont converter law is
+//   unpublished, damping uses exponential d = 0.2 * 10^(VQ/10), chosen by ear on
+//   2026-10-20 (listening test 2026-10-20-vcf-q-law, candidate B) over linear
+//   d = 0.2 + 0.18*VQ; Yamaha's sibling JP S59-49726 B2 (1976-01-12, figs. 5-6)
+//   used a linear converter. See Docs/research/vcf-authenticity-2026-10-20.md.
+// - Decramp & prewarp knee (0.22*fs to 0.88*fs ceiling): linear-proportional G
+//   above 0.22*fs and LP output `l - decramp * h` with least-squares fit
+//   `0.69*t^2 / (1 + 0.63*d^2*t^2 + 0.18*t^4)` against 768 kHz responses
+//   (300 Hz..42 kHz, res 0..1, 44.1/48 kHz; 48 kHz 1x residual <= 1.1 dB to
+//   12.5 kHz and <= 1.3 dB at 16 kHz for fc <= 8 kHz; up to +2.6/-6 dB above
+//   10 kHz at high Q). Held to reference by Tests/FilterRateTests.cpp.
+// - Newton solver: 7 iterations with 1e-9 convergence tolerance and monotone
+//   bracketed halving fallback (solveBracketed) past G > 1.3 (~0.4% of extreme
+//   randomized patches at full drive/Q near 0.88*fs).
 
 // The shared M-board service procedure (CS-60 manual p.38, section VI)
 // trims sine-only CP4 to 1Vpp and filtered pulse-only CP4 to .8Vpp, using
@@ -1233,17 +782,17 @@ struct FilterChain {
     double process(double waveSum, double branches, double hpFrequency, double lpFrequency,
                    double hpResonance, double lpResonance, double drive, double fs) {
         const double inputScale=.3*drive; // shared, uncalibrated WSC/OTA voltage scale
-        const double high=hp.process(inputScale*waveSum/branches,hpFrequency,hpResonance,
+        const double high=hp.Process(inputScale*waveSum/branches,hpFrequency,hpResonance,
                                      fs,true,branches/150e3,3/150e3);
-        const double low=lp.process(high,lpFrequency,lpResonance,fs,false);
+        const double low=lp.Process(high,lpFrequency,lpResonance,fs,false);
         return low*filteredVcaCalibration/inputScale;
     }
     CERES_ALWAYS_INLINE double process(double waveSum, double branches, double hpFrequency, double lpFrequency,
                                        double drive,
                                        const OtaNetwork& hpNetwork, const OtaNetwork& lpNetwork) {
         const double inputScale=.3*drive;
-        const double high=hp.process(inputScale*waveSum/branches,hpFrequency,true,hpNetwork);
-        const double low=lp.process(high,lpFrequency,false,lpNetwork);
+        const double high=hp.Process(inputScale*waveSum/branches,hpFrequency,true,hpNetwork);
+        const double low=lp.Process(high,lpFrequency,false,lpNetwork);
         return low*filteredVcaCalibration/inputScale;
     }
 #if defined(CERES_FILTER_LANES)
@@ -1253,9 +802,9 @@ struct FilterChain {
             double drive, const OtaNetwork& hpNetwork, const OtaNetwork& lpNetwork, double* low) {
         const double inputScale=.3*drive;
         double high[2];
-        OtaSvf::processPair(first.hp,second.hp,inputScale*waveSum[0]/branches,inputScale*waveSum[1]/branches,
+        OtaSvf::ProcessPair(first.hp,second.hp,inputScale*waveSum[0]/branches,inputScale*waveSum[1]/branches,
             hpFrequency[0],hpFrequency[1],true,hpNetwork,high[0],high[1]);
-        OtaSvf::processPair(first.lp,second.lp,high[0],high[1],lpFrequency[0],lpFrequency[1],
+        OtaSvf::ProcessPair(first.lp,second.lp,high[0],high[1],lpFrequency[0],lpFrequency[1],
             false,lpNetwork,low[0],low[1]);
         low[0]=low[0]*filteredVcaCalibration/inputScale;
         low[1]=low[1]*filteredVcaCalibration/inputScale;
@@ -1269,8 +818,8 @@ struct FilterChain {
         OtaSvf* const lp[4]={&chain[0]->lp,&chain[1]->lp,&chain[2]->lp,&chain[3]->lp};
         double source[4], high[4];
         for (unsigned i=0;i<4;++i) source[i]=inputScale*waveSum[i]/branches;
-        OtaSvf::processQuad(hp,source,hpFrequency,true,hpNetwork,high);
-        OtaSvf::processQuad(lp,high,lpFrequency,false,lpNetwork,low);
+        OtaSvf::ProcessQuad(hp,source,hpFrequency,true,hpNetwork,high);
+        OtaSvf::ProcessQuad(lp,high,lpFrequency,false,lpNetwork,low);
         for (unsigned i=0;i<4;++i) low[i]=low[i]*filteredVcaCalibration/inputScale;
     }
 #endif
@@ -1314,9 +863,9 @@ constexpr double outputCouplingTau[4]={1e-6*100e3,1e-6*(27e3+100e3),
 // tanh is not constexpr in C++17, so tanh(k) is written out (std::tanh(1.4020)).
 constexpr double wscSineDrive=1.4020;
 constexpr double wscSineTanhDrive=0.8857831884152492;
-CERES_ALWAYS_INLINE double wscSine(double input) {return fastTanh(wscSineDrive*input)/wscSineTanhDrive;}
+CERES_ALWAYS_INLINE double wscSine(double input) {return TanhEstrin(wscSineDrive*input)/wscSineTanhDrive;}
 CERES_ALWAYS_INLINE double wscSineSlope(double input) {
-    const double t=fastTanh(wscSineDrive*input);
+    const double t=TanhEstrin(wscSineDrive*input);
     return wscSineDrive*(1-t*t)/wscSineTanhDrive;
 }
 // TO reaches STI through 4.7uF NP with 22k to ground (SM2 p.16): see Oscillator.
@@ -1700,25 +1249,7 @@ CERES_ALWAYS_INLINE double externalPreampStep(double y,double target,double alph
     return clamp(y,-externalPreampRail,externalPreampRail);
 }
 
-// Acklam's rational inverse normal CDF, relative error below 1.2e-9: one
-// uniform draw per Gaussian sample keeps the shared random sequence intact.
-double inverseNormal(double p) {
-    static constexpr double a[]={-3.969683028665376e+01,2.209460984245205e+02,-2.759285104469687e+02,
-        1.383577518672690e+02,-3.066479806614716e+01,2.506628277459239e+00};
-    static constexpr double b[]={-5.447609879822406e+01,1.615858368580409e+02,-1.556989798598866e+02,
-        6.680131188771972e+01,-1.328068155288572e+01};
-    static constexpr double c[]={-7.784894002430293e-03,-3.223964580411365e-01,-2.400758277161838e+00,
-        -2.549732539343734e+00,4.374664141464968e+00,2.938163982698783e+00};
-    static constexpr double d[]={7.784695709041462e-03,3.224671290700398e-01,2.445134137142996e+00,
-        3.754408661907416e+00};
-    const auto tail=[](double q) {
-        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5])/((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1);
-    };
-    if (p<.02425) return tail(inlineSqrt(-2*protocodus::dsp::math::Log(p)));
-    if (p>1-.02425) return -tail(inlineSqrt(-2*protocodus::dsp::math::Log(1-p)));
-    const double q=p-.5, r=q*q;
-    return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q/(((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1);
-}
+// Gaussian noise draws use ProtocodusDSP::math::GaussianOf(word) (1 word/draw).
 
 // One shared SUB source. Discontinuities use the same short analytic BLEP
 // correction as the VCO pulse, without tables. Noise comes from the shared
@@ -1897,69 +1428,29 @@ struct Oscillator {
 // EdgeLevel is ProtocodusDSP/Oscillators/Blep.h's minimum-phase 3-tap
 // 1/sinc^2 compensator for 2-sample PolyBLEP/PolyBLAMP roll-off.
 
-struct Decimator {
-    static constexpr unsigned maxTaps = 249;
-    std::array<double,maxTaps> h{};
-    std::array<double,2*maxTaps> history{};
-    const unsigned taps;
-    unsigned cursor = 0;
-    explicit Decimator(unsigned factor=4) : taps(62*factor+1) {
-        const double cutoff = factor==4 ? .1125 : .225;
-        // 90% of output Nyquist; same31-host-sample group delay at2x/4x.
-        // Coefficient generation and normalization retain their original order.
-        const double norm = protocodus::dsp::math::BesselI0(10);
-        double sum = 0;
-        for (unsigned i = 0; i < taps; ++i) {
-            const double n = static_cast<double>(i) - (taps-1)*.5;
-            const double r = n / ((taps-1)*.5);
-            const double sinc = n == 0 ? 2*cutoff : protocodus::dsp::math::Sin(2*pi*cutoff*n)/(pi*n);
-            h[i] = sinc * protocodus::dsp::math::BesselI0(10*inlineSqrt(std::max(0.0,1-r*r))) / norm;
-            sum += h[i];
-        }
-        for (unsigned i=0;i<taps;++i) h[i] /= sum;
-    }
-    CERES_ALWAYS_INLINE void push(double x) {
-        cursor = (cursor == 0 ? taps : cursor) - 1;
-        history[cursor] = x;
-        history[cursor + taps] = x;
-    }
-    // Mirroring makes [cursor, cursor+taps) one contiguous window, newest
-    // first. Symmetric taps share a multiply after adding opposite samples;
-    // four partial sums keep their additions independent. Folding changes
-    // the final double bits, checked at float32 output by the parity drivers.
-    CERES_ALWAYS_INLINE double output() const {
-        const double* p = history.data() + cursor;
-        const unsigned half = taps >> 1;
-        unsigned i = 0;
-        Double2 low = Double2::Splat(0.0), high = Double2::Splat(0.0);
-        for (; i + 4 <= half; i += 4) {
-            const Double2 reverseLow = Double2::Of(p[taps - 1 - i], p[taps - 2 - i]);
-            const Double2 reverseHigh = Double2::Of(p[taps - 3 - i], p[taps - 4 - i]);
-            low = MulAdd(low, Double2::Load(h.data() + i), Double2::Load(p + i) + reverseLow);
-            high = MulAdd(high, Double2::Load(h.data() + i + 2), Double2::Load(p + i + 2) + reverseHigh);
-        }
-        double s0 = low[0], s1 = low[1], s2 = high[0], s3 = high[1];
-        for (; i < half; ++i) s0 += h[i] * (p[i] + p[taps - 1 - i]);
-        s0 += h[half] * p[half];
-        return (s0 + s1) + (s2 + s3);
-    }
-    void clear() { history.fill(0); cursor = 0; }
-};
+// Symmetric odd-tap Kaiser-windowed sinc FIR decimator (beta = 10, cutoff 0.45/factor
+// = 0.1125 at 4x / 0.225 at 2x, 90% of output Nyquist, 249 taps at 4x / 125 at 2x)
+// preserving the exact 31-host-sample group delay across 2x and 4x.
 struct OutputRate {
-    Decimator four{4}, two{2};
+    IntegerFactorDecimator<62, 4> four;
+    IntegerFactorDecimator<62, 2> two;
     std::array<double,Synth::outputLatency+1> delay{};
     unsigned cursor=0;
+    OutputRate() noexcept {
+        four.PrepareSymmetric(4, Synth::outputLatency, 10.0, 0.45);
+        two.PrepareSymmetric(2, Synth::outputLatency, 10.0, 0.45);
+    }
     CERES_ALWAYS_INLINE void push(double value,unsigned factor) {
-        if(factor==4)four.push(value);
-        else if(factor==2)two.push(value);
+        if(factor==4)four.Push(value);
+        else if(factor==2)two.Push(value);
         else {delay[cursor]=value;cursor=(cursor+1)%delay.size();}
     }
     CERES_ALWAYS_INLINE double output(unsigned factor) const {
-        if(factor==4)return four.output();
-        if(factor==2)return two.output();
+        if(factor==4)return four.Output();
+        if(factor==2)return two.Output();
         return delay[cursor]; // exact31-sample delay, no redundant1x low-pass
     }
-    void clear() {four.clear();two.clear();delay.fill(0);cursor=0;}
+    void clear() {four.Reset();two.Reset();delay.fill(0);cursor=0;}
 };
 } // namespace
 
@@ -2296,7 +1787,7 @@ struct Synth::Impl {
     };
     double fs, internalFs, rateScale=1/double(Synth::oversampling);
     std::uint64_t seed, age = 0, hostSamples = 0;
-    Random random;
+    LegacyRandom random;
     Patch patch;
     std::array<Voice,Synth::maxVoiceCount> voices;
     unsigned voiceLimit=Synth::voiceCount, rateFactor=Synth::oversampling;
@@ -2337,7 +1828,7 @@ struct Synth::Impl {
     unsigned limiterSteps=1;
     // Substeps after the first draw from their own stream, so the shared
     // stream keeps one draw per sample and drift is unchanged.
-    Random limiterRandom{1};
+    LegacyRandom limiterRandom{1};
     OutputCoupling pickupCoupling;
     OutputCoupling::Coefficients pickupCoefficients;
     // Guide printed32: SUB-N is the limiter output N through22k/.1uF,
@@ -2433,8 +1924,8 @@ struct Synth::Impl {
         // branch per enabled waveform gate. Ideal low-Z WSC/noise outputs,
         // negligible enabled-FET resistance; disabled gates are open.
         hpSourceBranches=2+(patch.saw>0 ? 1:0)+(patch.pulse>0 ? 1:0);
-        hpFilterNetwork.configure(internalFs,hpSourceBranches/150e3,3/150e3);
-        lpFilterNetwork.configure(internalFs);
+        hpFilterNetwork.Configure(internalFs,hpSourceBranches/150e3,3/150e3);
+        lpFilterNetwork.Configure(internalFs);
         ampCoefficients = envelopeCoefficients(internalFs,patch.ampAttack,
             patch.ampDecay,effectiveRelease(patch.ampRelease,patch.globalRelease),
             patch.ampAttackHeadroom,patch.ampAttackSaturation);
@@ -2608,7 +2099,7 @@ struct Synth::Impl {
             !ringDepth.Settled();
     }
     void reset() {
-        random = Random(seed);
+        random = LegacyRandom(seed);
         voices = {}; hostSamples = 0;
         age = 0; lfoPhase = 0; pwmPhase = 0; lastSub=0;
         pressureTarget = pressureValue = bend = 0;
@@ -2617,7 +2108,7 @@ struct Synth::Impl {
         physicalKeyPresses=0; lastAssignedKey=60;
         subNoiseMemory=lastSubNoise=limiterInput=limiterOutput=0; pickupCoupling={};
         externalTarget=externalPrevious=externalNow=externalPreamp=0; externalCoupling={};
-        limiterRandom=Random(seed^0xd1b54a32d192ed03ULL); ringEnvelope={}; ringPhase=ringCarrier=0;
+        limiterRandom=LegacyRandom(seed^0xd1b54a32d192ed03ULL); ringEnvelope={}; ringPhase=ringCarrier=0;
         ringFrequency=patch.ringRate; ringWetCoupling={}; ringSignalCoupling={};
         snapLevels();
         cachedRingExp=0; cachedRingFactor=1;
@@ -2633,20 +2124,20 @@ struct Synth::Impl {
         // Preserve the original four-board random initialization and shared
         // audio/drift stream exactly. Extra virtual boards never consume that
         // stream during setup; they use a separate deterministic seed stream.
-        Random extra(seed^0x9e3779b97f4a7c15ULL);
+        LegacyRandom extra(seed^0x9e3779b97f4a7c15ULL);
         for (unsigned i=0;i<voices.size();++i) {
             auto& voice=voices[i];
             auto& initialRandom=i<Synth::voiceCount ? random : extra;
-            voice.osc.phase = initialRandom.unit();
+            voice.osc.phase = initialRandom.Uniform();
             voice.filter.voltage = voice.filterEnvelope = patch.filterInitial;
             voice.amp.voltage = ampEnvelopeFloor;
-            voice.driftTarget = initialRandom.bipolar();
-            voice.driftCountdown = static_cast<unsigned>(internalFs * (.1 + initialRandom.unit()*.5));
+            voice.driftTarget = initialRandom.Bipolar();
+            voice.driftCountdown = static_cast<unsigned>(internalFs * (.1 + initialRandom.Uniform()*.5));
         }
         // Board tolerances come from their own seeded streams, drawn for every
         // physical slot in a fixed order, so the shared audio/drift stream is
         // untouched and board i is the same unit at every polyphony/quality.
-        Random boards(seed^0x5851f42d4c957f2dULL), moreBoards(seed^0x2545f4914f6cdd1dULL);
+        LegacyRandom boards(seed^0x5851f42d4c957f2dULL), moreBoards(seed^0x2545f4914f6cdd1dULL);
         for (auto& voice : voices) voice.board.draw(boards,moreBoards);
         updateBoardScales();
         // An idle board rests at its own VCA-EG floor (VR17).
@@ -2704,8 +2195,8 @@ struct Synth::Impl {
     // measured): its 0.2-0.7s hold and .3s smoothing have no source.
     CERES_ALWAYS_INLINE void advanceDrift(Voice& v) {
         if (v.driftCountdown-- == 0) {
-            v.driftTarget = random.bipolar();
-            v.driftCountdown = static_cast<unsigned>(internalFs * (.2 + random.unit()*.5));
+            v.driftTarget = random.Bipolar();
+            v.driftCountdown = static_cast<unsigned>(internalFs * (.2 + random.Uniform()*.5));
         }
         v.drift += (v.driftTarget-v.drift) * driftCoefficient;
     }
@@ -2722,10 +2213,10 @@ struct Synth::Impl {
         const double ringExp = ringDepth.value * ringControl;
         if (ringExp != cachedRingExp) {
             cachedRingExp = ringExp;
-            cachedRingFactor = ringExp == 0.0 ? 1.0 : std::exp2(ringExp);
+            cachedRingFactor = ringExp == 0.0 ? 1.0 : protocodus::dsp::math::Exp2(ringExp);
         }
         ringFrequency=clamp(patch.ringRate*cachedRingFactor,.2,220);
-        ringCarrier=std::sin(2*pi*ringPhase);
+        ringCarrier=sinTurn(ringPhase);
         ringPhase=wrapUnit(ringPhase+ringFrequency*dt);
         // Keep this free-running passive network connected even at mix0.
         ringCoupledCarrier=ringCarrierCoupling.process(ringCarrier);
@@ -2787,8 +2278,8 @@ struct Synth::Impl {
         hasProcessed=true;
         const double dt = 1 / internalFs;
         pressureValue += (pressureTarget-pressureValue) * pressureCoefficient;
-        random.skip(1);
-        limiterRandom.skip(limiterSteps-1);
+        random.Skip(1);
+        limiterRandom.Skip(limiterSteps-1);
         const bool external=patch.lfoWaveform==5;
         const double externalSub=advanceExternal();
         const double lfo = external ? externalSub
@@ -2868,8 +2359,8 @@ struct Synth::Impl {
         if (noiseUsed) {
             double limiterSum=0;
             for (unsigned step=0; step<limiterSteps; ++step) {
-                const double draw=step ? limiterRandom.unit() : random.unit();
-                limiterInput=limiterPole*limiterInput+limiterInnovation*inverseNormal(draw+0x1.0p-54);
+                const std::uint64_t word=step ? limiterRandom.Next() : random.Next();
+                limiterInput=limiterPole*limiterInput+limiterInnovation*GaussianOf(word);
                 const double pickup=pickupCoupling.process(limiterInput,pickupCoefficients);
                 limiterOutput=pickup<0 ? std::max(-1.0,limiterOutput-limiterStep)
                     : std::min(1.0,limiterOutput+limiterStep);
@@ -2880,8 +2371,8 @@ struct Synth::Impl {
             subNoiseMemory=2*subNoise-subNoiseMemory;
             lastSubNoise=subNoise*subNoiseRail;
         } else {
-            random.skip(1);
-            limiterRandom.skip(limiterSteps-1);
+            random.Skip(1);
+            limiterRandom.Skip(limiterSteps-1);
         }
         const bool external=patch.lfoWaveform==5;
         const double externalSub=advanceExternal();
@@ -2896,8 +2387,8 @@ struct Synth::Impl {
         effectiveLpResonance=clamp(lpResonanceAnchor-qVoltageOffset*.1,0,1);
         // All boards see the same smoothed Q buses. Keep the original
         // exponential and multiplication order, evaluated once per bus.
-        hpFilterNetwork.setResonance(effectiveHpResonance);
-        lpFilterNetwork.setResonance(effectiveLpResonance);
+        hpFilterNetwork.SetResonance(effectiveHpResonance);
+        lpFilterNetwork.SetResonance(effectiveLpResonance);
         // R7 LC sums LEVEL(270k) and SUB(120k) currents before common VCA2.
         // PN3 VCF/VCA depth pots share SUO and ground; their passive R7
         // paths do not invert. Positive LI raises VCA gain (Guide pp.40–41),
@@ -3399,27 +2890,27 @@ std::vector<double> outputRateImpulse(unsigned factor,std::size_t hostFrames,uns
     return result;
 }
 std::vector<double> ringCarrierResponse(double fs,const std::vector<double>& input) {
-    if(!std::isfinite(fs)||fs<100||fs>1536000)
+    if(!inlineFinite(fs)||fs<100||fs>1536000)
         throw std::invalid_argument("Invalid ring carrier probe sample rate");
     RingCarrierCoupling coupling;coupling.configure(fs);
     std::vector<double> result;result.reserve(input.size());
     for(double value:input) {
-        if(!std::isfinite(value))throw std::invalid_argument("Nonfinite ring carrier probe input");
+        if(!inlineFinite(value))throw std::invalid_argument("Nonfinite ring carrier probe input");
         result.push_back(coupling.process(value));
     }
     return result;
 }
 double ringSwitchingResponse(double differentialVolts) {
-    if(!std::isfinite(differentialVolts))throw std::invalid_argument("Nonfinite carrier differential voltage");
+    if(!inlineFinite(differentialVolts))throw std::invalid_argument("Nonfinite carrier differential voltage");
     return ringSteering(differentialVolts);
 }
 double outputPreampResponse(double volts,double volume) {
-    if(!std::isfinite(volts)||!std::isfinite(volume))throw std::invalid_argument("Nonfinite output preamp probe");
+    if(!inlineFinite(volts)||!inlineFinite(volume))throw std::invalid_argument("Nonfinite output preamp probe");
     return outputPreamp(volts,volume);
 }
 // Individual normalized section, using the same RC class/constants as voices.
 std::vector<double> outputCouplingImpulse(unsigned stage,double fs,std::size_t frames) {
-    if(stage>=4 || !std::isfinite(fs) || fs<100 || fs>1536000)
+    if(stage>=4 || !inlineFinite(fs) || fs<100 || fs>1536000)
         throw std::invalid_argument("Invalid output coupling probe");
     OutputCoupling rc;std::vector<double> values(frames);
     for(std::size_t i=0;i<frames;++i)values[i]=rc.process(i==0?1.:0.,outputCouplingTau[stage],fs);
@@ -3429,25 +2920,25 @@ std::vector<double> outputCouplingImpulse(unsigned stage,double fs,std::size_t f
 std::vector<double> filterImpulse(double fs,double cutoff,double resonance,bool highPass,
                                  std::size_t frames,double amplitude,double sourceConductance,
                                  double referenceSourceConductance) {
-    if (!std::isfinite(fs) || fs < 100 || !std::isfinite(cutoff) || cutoff <= 0 ||
-        !std::isfinite(resonance) || !std::isfinite(amplitude) ||
-        !std::isfinite(sourceConductance) || sourceConductance<=0 || sourceConductance>1 ||
-        !std::isfinite(referenceSourceConductance) || referenceSourceConductance<=0 || referenceSourceConductance>1)
+    if (!inlineFinite(fs) || fs < 100 || !inlineFinite(cutoff) || cutoff <= 0 ||
+        !inlineFinite(resonance) || !inlineFinite(amplitude) ||
+        !inlineFinite(sourceConductance) || sourceConductance<=0 || sourceConductance>1 ||
+        !inlineFinite(referenceSourceConductance) || referenceSourceConductance<=0 || referenceSourceConductance>1)
         throw std::invalid_argument("Invalid filter probe input");
     OtaSvf filter;
     std::vector<double> result(frames);
     for (std::size_t i = 0; i < frames; ++i)
-        result[i] = filter.process(i == 0 ? amplitude : 0,cutoff,resonance,fs,highPass,
+        result[i] = filter.Process(i == 0 ? amplitude : 0,cutoff,resonance,fs,highPass,
                                    sourceConductance,referenceSourceConductance);
     return result;
 }
 
 std::vector<double> filterCascadeImpulse(double fs,double hpCutoff,double lpCutoff,
     double hpResonance,double lpResonance,unsigned branches,std::size_t frames,double amplitude,double drive) {
-    if (!std::isfinite(fs) || fs<100 || fs>1536000 ||
-        !std::isfinite(hpCutoff) || hpCutoff<=0 || !std::isfinite(lpCutoff) || lpCutoff<=0 ||
-        !std::isfinite(hpResonance) || !std::isfinite(lpResonance) ||
-        !std::isfinite(amplitude) || !std::isfinite(drive) || drive<.05 || drive>8 ||
+    if (!inlineFinite(fs) || fs<100 || fs>1536000 ||
+        !inlineFinite(hpCutoff) || hpCutoff<=0 || !inlineFinite(lpCutoff) || lpCutoff<=0 ||
+        !inlineFinite(hpResonance) || !inlineFinite(lpResonance) ||
+        !inlineFinite(amplitude) || !inlineFinite(drive) || drive<.05 || drive>8 ||
         branches<2 || branches>4)
         throw std::invalid_argument("Invalid filter cascade probe input");
     FilterChain chain;
@@ -3460,7 +2951,7 @@ std::vector<double> filterCascadeImpulse(double fs,double hpCutoff,double lpCuto
 
 std::vector<double> envelopeTrace(double fs,const Patch& supplied,bool filter,
     std::size_t frames,const std::vector<EnvelopeGate>& gates) {
-    if (!std::isfinite(fs) || fs < 100 || fs > 1536000)
+    if (!inlineFinite(fs) || fs < 100 || fs > 1536000)
         throw std::invalid_argument("Invalid envelope probe sample rate");
     for (std::size_t i=0; i<gates.size(); ++i)
         if (gates[i].frame>=frames || (i && gates[i].frame<gates[i-1].frame))
@@ -3492,8 +2983,8 @@ std::vector<double> envelopeTrace(double fs,const Patch& supplied,bool filter,
 
 std::vector<OscillatorFrame> oscillatorTrace(double fs,double frequency,
     const Patch& supplied,std::size_t frames,double initialPhase) {
-    if (!std::isfinite(fs) || fs<100 || fs>1536000 ||
-        !std::isfinite(frequency) || frequency<=0 || !std::isfinite(initialPhase))
+    if (!inlineFinite(fs) || fs<100 || fs>1536000 ||
+        !inlineFinite(frequency) || frequency<=0 || !inlineFinite(initialPhase))
         throw std::invalid_argument("Invalid oscillator probe input");
     const Patch patch=validatePatch(supplied);
     Oscillator oscillator; oscillator.phase=wrap(initialPhase);

@@ -132,9 +132,10 @@ void productionLifecycle(){
             if(frame==219)wet.noteOff(64);
             if(frame==333){p.ringRate=30;p.ringMix=0;dry.setPatch(p);p.ringMix=1;wet.setPatch(p);}
             dry.process();wet.process();const auto d=dry.modulationState(),w=wet.modulationState();
-            near(d.ringCarrier,input[frame*4+3],0,"Raw oscillator arithmetic unchanged");
+            // Audio path uses ProtocodusDSP::math::SinTurns (within ~1e-15 of std::sin(2*pi*phase)).
+            near(d.ringCarrier,input[frame*4+3],1e-15,"Raw oscillator arithmetic unchanged");
             near(w.ringCarrier,d.ringCarrier,0,"Notes and mix cannot reset carrier phase");
-            near(d.ringCoupledCarrier,expected[frame*4+3],0,"Real engine uses exact probe network even at mix0");
+            near(d.ringCoupledCarrier,expected[frame*4+3],1e-15,"Real engine uses exact probe network even at mix0");
             near(w.ringCoupledCarrier,d.ringCoupledCarrier,0,"Wet/dry carrier history identical across note/patch events");
         }
         const double raw=dry.modulationState().ringCarrier;

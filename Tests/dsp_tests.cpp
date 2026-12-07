@@ -441,6 +441,8 @@ void outputLifecycleAndPolarity() {
     render(sign,start);
     const auto audio=render(sign,4800);
     double cross=0,energy=0,referenceEnergy=0;
+    // Independent absolute phase reference: first SplitMix64 Uniform() value for
+    // seed 1, the WSC sine on that phase, ...
     for (std::size_t i=0;i<audio.size();++i) {
         const double phase=.5665615751722809+440*(double(start+i)-(121.0-.2247)/4)/48000;
         const double tri=2*std::abs(1-2*(phase-std::floor(phase)))-1;
