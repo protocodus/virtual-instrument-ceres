@@ -428,6 +428,7 @@ if(BUILD_TESTING)
         endif()
         add_executable(CeresDspFuzz Tests/DspFuzz.cpp Source/DSP/ceres.cpp)
         target_include_directories(CeresDspFuzz PRIVATE Source Source/DSP)
+        target_link_libraries(CeresDspFuzz PRIVATE Protocodus::DSP)
         set_target_properties(CeresDspFuzz PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
         target_compile_options(CeresDspFuzz PRIVATE
             -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
