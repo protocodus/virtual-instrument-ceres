@@ -1,5 +1,8 @@
 #include "ceres.hpp"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "ProtocodusDSP/Filters/AnalogFilter.h"
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -11,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <cstring>
 #if !defined(CERES_EMBEDDED_TARGET)
 #include <stdexcept>
 #endif
@@ -933,25 +935,27 @@ double outputPreamp(double volts,double volume) {
     return clamp(volts*outputPreampGain*volume,outputRailLow,outputRailHigh);
 }
 
+inline bool stringsEqual(const char* a, const char* b) noexcept {
+    if (!a || !b) return a == b;
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
 struct OutputCoupling {
-    double memory=0;
-    // The trapezoid's g = 1/(2 fs tau) and the input's share 1/(1+g) depend
-    // on the rate and the part alone: fixed once per configuration, so the
-    // sample loop multiplies where it divided twice (two divisions on each
-    // coupling's recursion were a measurable share of the 1x cost; the
-    // reciprocal differs from the division by at most an ulp).
+    protocodus::dsp::filters::OnePole filter{};
+    // The trapezoid's g = 1/(2 fs tau) and G = g/(1+g) depend on the rate and
+    // the part alone: fixed once per configuration.
     struct Coefficients {
-        double feedback=0, share=1;
+        double G=0;
         Coefficients() = default;
         Coefficients(double tau,double fs) {
-            const double g=1/(2*fs*tau);
-            feedback=2*g; share=1/(1+g);
+            protocodus::dsp::filters::OnePole tmp;
+            tmp.SetPrewarped(1/(2*fs*tau));
+            G=tmp.G;
         }
     };
     CERES_ALWAYS_INLINE double process(double x,const Coefficients& c) {
-        const double high=(x-memory)*c.share;
-        memory+=c.feedback*high;
-        return high;
+        return protocodus::dsp::filters::OnePole::StepHigh(x,c.G,filter.s);
     }
     double process(double x,double tau,double fs) { return process(x,Coefficients(tau,fs)); }
 };
@@ -996,11 +1000,10 @@ inline void retargetRamp(LinearRamp& ramp, double to, unsigned samples) {
 
 // H(s) = (n0+n1.s)/(d0+d1.s+d2.s^2) for the two-node network above, bilinear.
 struct ExpressionNetwork {
-    double b0=1,b1=0,b2=0,a1=0,a2=0;
-    double x1=0,x2=0,y1=0,y2=0;
+    protocodus::dsp::filters::AnalogFilter<2> filter{};
     // MI's midband load on the MODULATION wiper (see ringMixLoad).
     double load=ringMixLoad;
-    void clear() { x1=x2=y1=y2=0; }
+    void clear() { filter.Reset(); }
     void configure(double expression,double fs) {
         const double travel=clamp(1-expression,0.0,1.0)*10;
         const auto index=static_cast<std::size_t>(travel<10 ? travel : 9);
@@ -1020,19 +1023,13 @@ struct ExpressionNetwork {
         const double d0=2*g*sum-g*g;
         const double d1=sum*(2*g*tau+expressionShuntCap)+2*g*expressionOutCap-g*g*tau;
         const double d2=expressionOutCap*(2*g*tau+expressionShuntCap);
-        const double k=2*fs, a0=d0+d1*k+d2*k*k;
-        b0=(n0+n1*k)/a0; b1=2*n0/a0; b2=(n0-n1*k)/a0;
-        a1=(2*d0-2*d2*k*k)/a0; a2=(d0-d1*k+d2*k*k)/a0;
+        filter.Design({n0, n1, 0.0}, {d0, d1, d2}, fs, 0.0, false);
     }
-    double process(double x) {
-        const double y=b0*x+b1*x1+b2*x2-a1*y1-a2*y2;
-        x2=x1; x1=x; y2=y1; y1=y;
-        return y;
-    }
+    double process(double x) { return filter.Process(x); }
     // The fully open pedal is a wire. Its history follows the signal, so a
     // pedal leaving full travel starts from where the wire was, not from the
     // last time the cell conducted.
-    void follow(double x) { x2=x1; x1=x; y2=y1; y1=x; }
+    void follow(double x) { filter.Follow(x); }
 };
 
 // Direct CS-50 PRA: four 100uF capacitors around the uA796 carrier input.
@@ -1043,60 +1040,29 @@ struct ExpressionNetwork {
 // Ideal sine source; the IG00150's output impedance and the .047uF on its
 // pin 6 are not modelled (the source impedance is unpublished).
 struct RingCarrierCoupling {
-    std::array<std::array<double,4>,4> inverse{};
-    // inverse by row pairs, [pair][column], for Double2 lanes (alignof <= 8).
-    Double2 rowPairs[2][4]{};
-    std::array<double,4> memory{};
-    void configure(double fs) {
-        std::array<std::array<double,4>,4> g{};
-        auto ground=[&](unsigned i,double r){g[i][i]+=1/r;};
-        auto edge=[&](unsigned i,unsigned j,double r){
-            const double y=1/r;g[i][i]+=y;g[j][j]+=y;g[i][j]-=y;g[j][i]-=y;
-        };
-        edge(0,1,33000+ringCarrierPortShunt);edge(1,2,820);edge(1,3,1200);
-        ground(2,1000);ground(3,390);
-        // TPT capacitor coordinates w=(x-source,b,a,s):
-        // (I+G/(2fsC))*v=memory+(source,0,0,0), memory'=2w-memory.
-        // Factor once at construction, not in the sample callback.
-        std::array<std::array<double,8>,4> augmented{};
-        for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j) {
-            augmented[i][j]=(i==j?1.:0.)+g[i][j]/(2*fs*100e-6);
-            augmented[i][j+4]=(i==j?1.:0.);
-        }
-        for(unsigned col=0;col<4;++col) {
-            unsigned pivot=col;
-            for(unsigned row=col+1;row<4;++row)
-                if(inlineAbs(augmented[row][col])>inlineAbs(augmented[pivot][col]))pivot=row;
-            std::swap(augmented[col],augmented[pivot]);
-            const double diagonal=augmented[col][col];
-            for(double& value:augmented[col])value/=diagonal;
-            for(unsigned row=0;row<4;++row)if(row!=col) {
-                const double multiplier=augmented[row][col];
-                for(unsigned j=0;j<8;++j)augmented[row][j]-=multiplier*augmented[col][j];
-            }
-        }
-        for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)inverse[i][j]=augmented[i][j+4];
-        for(unsigned i=0;i<2;++i)for(unsigned j=0;j<4;++j)
-            rowPairs[i][j]=Double2::Of(inverse[2*i][j],inverse[2*i+1][j]);
-        clear();
+    protocodus::dsp::circuits::LinearCircuit<5,4,1,1> circuit{};
+    static constexpr double outputShare=ringCarrierPortShunt/(33000+ringCarrierPortShunt);
+    RingCarrierCoupling() {
+        // Node 1=source, 2=m, 3=b (pin 8), 4=a (audio bias), 5=s (bypassed supply).
+        circuit.AddVoltageInput(1);
+        circuit.AddCapacitor(1,2,100e-6);
+        circuit.AddCapacitor(3,0,100e-6);
+        circuit.AddCapacitor(4,0,100e-6);
+        circuit.AddCapacitor(5,0,100e-6);
+        circuit.AddResistor(2,3,33000+ringCarrierPortShunt);
+        circuit.AddResistor(3,4,820);
+        circuit.AddResistor(3,5,1200);
+        circuit.AddResistor(4,0,1000);
+        circuit.AddResistor(5,0,390);
+        circuit.AddVoltageOutput(2,3);
     }
-    void clear() {memory.fill(0);}
+    void configure(double fs) { circuit.Prepare(fs); }
+    void clear() { circuit.Reset(); }
     CERES_ALWAYS_INLINE double process(double source) {
-        const double r0=memory[0]+source, r1=memory[1], r2=memory[2], r3=memory[3];
-        // Rows 0-1 and 2-3 in two-double lanes, each lane's sum in the
-        // scalar order below.
-        const auto& w=rowPairs;
-        const Double2 a=MulAdd(MulAdd(MulAdd(w[0][0]*r0,w[0][1],Double2::Splat(r1)),
-            w[0][2],Double2::Splat(r2)),w[0][3],Double2::Splat(r3));
-        const Double2 c=MulAdd(MulAdd(MulAdd(w[1][0]*r0,w[1][1],Double2::Splat(r1)),
-            w[1][2],Double2::Splat(r2)),w[1][3],Double2::Splat(r3));
-        const double n0=a[0], n1=a[1], n2=c[0], n3=c[1];
-        memory[0]=2*(n0-source)-memory[0];
-        memory[1]=2*n1-r1;
-        memory[2]=2*n2-r2;
-        memory[3]=2*n3-r3;
+        double y=0;
+        circuit.Process(&source,&y);
         // Actual pin7-pin8 carrier per volt of source; no gain normalization.
-        return (n0-n1)*(ringCarrierPortShunt/(33000+ringCarrierPortShunt));
+        return y*outputShare;
     }
 };
 
@@ -1502,7 +1468,7 @@ double subFilterLeverOctaves(double travel) {
 bool setParameter(Patch& patch, const char* key, double value) {
     if (!key || !inlineFinite(value)) return false;
     for (const auto& parameter : parameters) {
-        if (std::strcmp(key,parameter.key) == 0) {
+        if (stringsEqual(key,parameter.key)) {
             patch.*(parameter.member) = parameterValue(parameter,value);
             return true;
         }
@@ -2050,7 +2016,7 @@ struct Synth::Impl {
     static constexpr float restLevel=0x1p-24f;
     bool canRest() const {
         if (physicalKeyPresses || ringEnvelope.stage!=Envelope::Idle || levelsMoving) return false;
-        if (externalTarget!=0 || externalPreamp!=0 || inlineAbs(externalCoupling.memory)>1e-9) return false;
+        if (externalTarget!=0 || externalPreamp!=0 || inlineAbs(externalCoupling.filter.s)>1e-9) return false;
         for (unsigned i=0; i<std::max(voiceLimit,Synth::voiceCount); ++i) {
             const auto& v=voices[i];
             if (v.held || v.pedalHeld || v.amp.stage!=Envelope::Idle || v.amp.voltage>0 ||
@@ -3238,7 +3204,7 @@ ParameterInfo parameterInfo(std::size_t index) noexcept {
 bool getParameter(const Patch& patch, const char* key, double& value) noexcept {
     if (!key) return false;
     for (const auto& parameter : parameters) {
-        if (std::strcmp(key,parameter.key)==0) {
+        if (stringsEqual(key,parameter.key)) {
             const double stored=patch.*(parameter.member);
             value=inlineFinite(stored) ? parameterValue(parameter,stored) : Patch{}.*(parameter.member);
             return true;

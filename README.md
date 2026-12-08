@@ -25,6 +25,11 @@ The CI-generated demos below play **eight of the circuit engine's 14 research pr
 
 ## Version history
 
+### 1.1.11 — 2026-12-08 — shared `ProtocodusDSP v0.26.0` coupling and expression primitives
+
+- `ExpressionNetwork` now runs on `AnalogFilter<2>` (transposed direct-form II bilinear discretization with `Follow` open-pedal bypass state tracking). Static patches and open-pedal bypass remain unchanged; live `expression` pedal sweeps differ from the earlier direct-form I state update during the transition while preserving click-free motion.
+- `OutputCoupling` now uses `OnePole::StepHigh` (adding `< 1e-100` denormal flushing on capacitor memory) and `RingCarrierCoupling` uses `LinearCircuit<5, 4, 1, 1>` with identical float32 audio output on static and modulated patches.
+
 ### 1.1.10 — 2026-12-07 — Ziggurat SUB noise source (`ProtocodusDSP v0.25.0`)
 
 - The noise generator now draws Ziggurat standard-normal variates (`GaussianOf`) instead of the earlier rational inverse-CDF approximation. Noise level, Gaussian distribution, and spectral density are unchanged, while the sample-by-sample noise realization differs from 1.1.9.
