@@ -25,6 +25,10 @@ The CI-generated demos below play **eight of the circuit engine's 14 research pr
 
 ## Version history
 
+### 1.1.12 — 2026-12-10 — 2× and 4× flat to 20 kHz
+
+- At 2× and 4× the output decimator no longer dulls the top of the band at a 44.1 kHz host: 19 kHz was 1.1 dB down and 20 kHz 7.6 dB (0.14 dB at 48 kHz); both are now within 0.001 dB at every host rate. What folds into 0–20 kHz from above sits at −90.6 dB at 44.1 kHz instead of −104 dB. Tap counts and the 31-sample latency are unchanged, and 1×, the default, is untouched. The owner chose it by ear on 2026-12-10 ([decision log](Docs/decisions.md)).
+
 ### 1.1.11 — 2026-12-08 — shared `ProtocodusDSP v0.26.0` coupling and expression primitives
 
 - `ExpressionNetwork` now runs on `AnalogFilter<2>` (transposed direct-form II bilinear discretization with `Follow` open-pedal bypass state tracking). Static patches and open-pedal bypass remain unchanged; live `expression` pedal sweeps differ from the earlier direct-form I state update during the transition while preserving click-free motion.
@@ -261,7 +265,7 @@ The output is mono. All configured voices and their capacitor states continue ru
 
 Configure before sending notes, or explicitly reset first, then reapply controllers. A changed configuration resets capacitor, oscillator and controller state while retaining the patch. A live adapter should wait for physical keys, pedal and active envelopes to be released, fade the residual tail, reset/configure, restore patch/controllers and fade back in. Panic alone does not reopen configuration. This API does not silently cut held notes or allocate new voices on the audio thread.
 
-The 4× path retains its original 249-tap FIR. The 2× path has a 125-tap FIR with the same nominal group delay; 1× uses an exact 31-sample delay and no redundant low-pass. Final-of-factor sampling retains the legacy fractional decimation phase, so the modes do not promise identical transients. All oscillators, filters, envelopes and circuit states actually run at the selected internal rate. Since 1.1.7 the filter and the oscillator edges are corrected for that rate, so a factory preset keeps its tone from 1× to 4× to within 1.3 dB up to 12.7 kHz at a 48 kHz host; the filter cutoff still stops at 0.88 of the internal rate (42 kHz at 48 kHz and 1×), above the audio band.
+The 4× path has a 249-tap FIR and the 2× path a 125-tap FIR, both with 31 host samples of group delay, flat to 20 kHz and folding nothing above −90 dB into 0–20 kHz from a 44.1 kHz host up; 1× uses an exact 31-sample delay and no redundant low-pass. Final-of-factor sampling retains the legacy fractional decimation phase, so the modes do not promise identical transients. All oscillators, filters, envelopes and circuit states actually run at the selected internal rate. Since 1.1.7 the filter and the oscillator edges are corrected for that rate, so a factory preset keeps its tone from 1× to 4× to within 1.3 dB up to 12.7 kHz at a 48 kHz host; the filter cutoff still stops at 0.88 of the internal rate (42 kHz at 48 kHz and 1×), above the audio band.
 
 Additional voices are a virtual extension of the four-board model. Each is a further board with its own tolerances, drawn from the same bands after the four physical boards, so every voice up to the voice count differs and a board stays the same at every voice count; the PRA's VR6 remains the four physical boards' trim. `voice_spread_cents` steps from board to board, centred on the voices in use. The calibrated common bus and per-voice gain remain unchanged; no voice-count normalization or limiter is added. Larger chords can increase rail saturation and output level. Extra voices use a separate initialization stream; at the default four-voice setting the original shared noise/drift stream remains exact. See [configuration validation](Docs/validation/poly-quality/README.md).
 

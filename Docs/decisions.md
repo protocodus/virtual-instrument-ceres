@@ -469,3 +469,33 @@ details summarised here.
   stays a Known gap. The choice does not license any constant: the filter
   correction's law is fitted to the network's own 768 kHz response, and the
   edge correction is derived from the band-limiting kernel.
+
+## 2026-12-10: the owner chose B for the output decimator at 2× and 4×
+
+### Output decimator at 2× and 4× (`ceres-decimator`, DSP audit 2026-12-10)
+
+- **Decided:** whether the 2× and 4× output should be flat to 20 kHz at a
+  44.1 kHz host, and if so at which cost: the shipping kernel lost 1.1 dB at
+  19 kHz and 7.6 dB at 20 kHz there (0.14 dB at 48 kHz). The measurements
+  give each kernel's response; they cannot say whether the restored top is
+  worth less rejection of what folds into the band, or 4 more samples of
+  latency.
+- **A:** the shipping kernel, Kaiser β 10 and cutoff 0.45 of the output
+  rate, 249 taps at 4× and 125 at 2×, 31 samples of latency.
+- **B:** the same length and latency, cutoff 0.5 of the output rate and
+  β 9.04 from Kaiser's formulas for a 20 kHz to fs−20 kHz transition over
+  62 output samples (90.8 dB). Flat to 20 kHz; the fold into 0–20 kHz is
+  −90.8 dB at 44.1 kHz where A's was −104 dB.
+- **C:** a longer kernel keeping β 10 at cutoff 0.5, 281 and 141 taps, at
+  35 samples of latency on every setting, 1× included; fold −99.5 dB.
+- **Material:** an open, bright Init saw, a sixteenth-note run C6–C8–C6, held
+  chords and a trill, 8 s at a 44.1 kHz host, 4×, four voices, seed
+  20261017, identical for every letter. Matched on whole-file RMS to A
+  (B and C −0.021 dB). The set was sent to the owner and is not committed.
+- **Chosen:** B, by ear. The key was not blind.
+- **Licensed:** B's kernel as rendered, with no change to the tap counts or
+  the 31-sample latency (Ceres 1.1.12). The rejection of what folds into
+  0–20 kHz drops from −104 to −90.6 dB at 44.1 kHz; that price is recorded,
+  and `Ceres.configuration_contracts` holds the kernel to −90 dB from
+  fs−20 kHz up and to 0.001 dB at 20 kHz. 1× runs no decimator and is
+  unchanged.

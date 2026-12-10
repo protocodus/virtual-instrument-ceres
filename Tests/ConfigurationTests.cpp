@@ -117,6 +117,16 @@ void outputFilters(){
             auto response=[&](double outputCycles){std::complex<double> z{};for(unsigned k=0;k<length;++k)z+=h[k]*std::polar(1.,-2*pi*outputCycles*k/factor);return std::abs(z);};
             near(response(.2),1,1e-5,"passband retained");
             require(response(.65)<1e-5,"images rejected at .65 output cycles");
+            // The kernel is designed for a 44.1 kHz host, the lowest rate it
+            // serves: flat to 20 kHz, and its Kaiser design attenuation
+            // (90.8 dB, ceres.cpp beside OutputRate) from 44.1-20 kHz up to
+            // the internal Nyquist, so nothing folds into 0-20 kHz above
+            // -90 dB. Higher host rates only widen both bands.
+            const double passEdge=20000/44100.,stopEdge=1-passEdge;
+            near(response(passEdge),1,1.2e-4,"flat to 20 kHz at a 44.1 kHz host (within .001 dB)");
+            double worst=0;
+            for(double cycles=stopEdge;cycles<=factor/2.;cycles+=1e-4)worst=std::max(worst,response(cycles));
+            require(worst<std::pow(10.,-90/20.),"images from 24.1 kHz at a 44.1 kHz host rejected by 90 dB");
         }
     }
 }

@@ -435,7 +435,7 @@ public:
     static constexpr unsigned maxVoiceCount = 16;
     // Default constants above retain source compatibility. Actual configuration
     // is available through the getters. Every quality has nominal group delay
-    // 31 host samples: direct delay at1x, FIR125 at2x, original FIR249 at4x.
+    // 31 host samples: direct delay at1x, FIR125 at2x, FIR249 at4x.
     // Final-of-factor decimation preserves the legacy fractional sampling phase;
     // qualities do not promise sample-identical transients or alias behavior.
     static constexpr unsigned outputLatency = 31;
