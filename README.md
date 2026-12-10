@@ -25,6 +25,10 @@ The CI-generated demos below play **eight of the circuit engine's 14 research pr
 
 ## Version history
 
+### 1.1.13 — 2026-12-10 — the top notes keep their pitch at 1×
+
+- At 1×, the default, notes above 8,640 Hz at 48 kHz (7,938 Hz at 44.1 kHz) all played at that one frequency, because the oscillator's step stopped at 0.18 of its rate; it now stops at the band-limited edges' own bound, half the rate, so MIDI 122, 124 and 127 play 9,397, 10,548 and 12,544 Hz instead of 8,640 Hz. Only notes that high at 1× change: an 88-key controller reaches them at 4′ (octave +1) or with PITCH raised. They alias heavily at 1× (Known gaps). The owner chose it by ear on 2026-12-10 ([decision log](Docs/decisions.md)).
+
 ### 1.1.12 — 2026-12-10 — 2× and 4× flat to 20 kHz
 
 - At 2× and 4× the output decimator no longer dulls the top of the band at a 44.1 kHz host: 19 kHz was 1.1 dB down and 20 kHz 7.6 dB (0.14 dB at 48 kHz); both are now within 0.001 dB at every host rate. What folds into 0–20 kHz from above sits at −90.6 dB at 44.1 kHz instead of −104 dB. Tap counts and the 31-sample latency are unchanged, and 1×, the default, is untouched. The owner chose it by ear on 2026-12-10 ([decision log](Docs/decisions.md)).

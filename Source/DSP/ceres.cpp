@@ -336,7 +336,7 @@ CERES_ALWAYS_INLINE double sinTurn(double p) {
 double wrap(double x) { return x - protocodus::dsp::math::Floor(x); }
 #endif
 // wrap for a phase that has left [0,1) by less than one turn, which is all
-// the phase arithmetic below ever does (steps are clamped under .18, the
+// the phase arithmetic below ever does (steps are clamped to 1/2, the
 // subtracted fractions are under 1): the same subtraction, with the floor
 // replaced by a sign test, so the result is bit for bit wrap's.
 CERES_ALWAYS_INLINE double wrapUnit(double x) { return x<0 ? x+1 : x>=1 ? x-1 : x; }
@@ -1258,7 +1258,12 @@ struct Oscillator {
         // normalization makes the descending segment exactly 1-2*phase.
         // A flat reset plateau followed by a 2r step is a reduced clamp model
         // of the published sketch, not a recovered hidden-chip transfer.
-        const double step = clamp(frequency / fs, 1e-8, .18);
+        // PolyBlep and PolyBlamp correct the samples within one step of an
+        // edge, so the same edge's next arrival must lie beyond that window:
+        // one period at least two samples, step <= 1/2. Every pitch below
+        // the oscillator's own Nyquist plays at its pitch (owner's choice by
+        // ear, 2026-12-10, Docs/decisions.md).
+        const double step = clamp(frequency / fs, 1e-8, .5);
         // Charge balance (guide printed p.28): C2*Vpp=(Iref-I)*tau=I*t, so
         // f=I/(Iref*tau) and the one-shot fills r=f*tau of every period at
         // every pitch, exactly, until I reaches Iref (r=1, f=1/tau=16.7kHz),

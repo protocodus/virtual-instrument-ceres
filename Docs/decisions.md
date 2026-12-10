@@ -499,3 +499,30 @@ details summarised here.
   and `Ceres.configuration_contracts` holds the kernel to −90 dB from
   fs−20 kHz up and to 0.001 dB at 20 kHz. 1× runs no decimator and is
   unchanged.
+
+## 2026-12-10: the owner chose B for the oscillator's pitch ceiling at 1×
+
+### Oscillator pitch ceiling at 1× (`ceres-oscillator-1x`, DSP audit 2026-12-10)
+
+- **Decided:** whether notes above 0.18 of the oscillator's rate should play
+  at their pitch. At 1×, the default since 1.1.6, that ceiling is 8,640 Hz at
+  48 kHz and 7,938 Hz at 44.1 kHz, and every note above it played at that
+  frequency. It is not a stability bound: PolyBLEP and PolyBLAMP need only a
+  step of at most one half. Whether such notes, which alias heavily at 1×,
+  are better at their pitch than all at one pitch is the by-ear part.
+- **A:** the shipping engine, step clamped to 0.18.
+- **B:** step clamped to 0.5, the PolyBLEP's own bound.
+- **Material:** Init, MIDI 108 to 127 and back to 112, 0.3 s a note, then 120
+  and 124 held, at 48 kHz, 1×, four voices, 256-frame blocks, seed 20261017,
+  through `RenderCeresPresetDemos`. Matched on whole-file RMS to A
+  (B +0.27 dB). The set was sent to the owner and is not committed.
+- **Chosen:** B, by ear. The key was not blind.
+- **Measurement agrees:** the key's FFT peaks put A's MIDI 122, 124, 125 and
+  127 all at 8,640 Hz (−145 to −645 cents) and B's at 9,397, 10,550, 11,173
+  and 12,542 Hz, each within a cent of its pitch; `Ceres.configuration_contracts`
+  now measures 122, 124 and 127 the same way.
+- **Licensed:** the 0.5 clamp (Ceres 1.1.13): every note below the
+  oscillator's Nyquist plays at its pitch at 1×. Nothing below the old
+  ceiling changes. It does not license a different edge correction, nor
+  claim that the 1× alias level of such notes is acceptable; that stays a
+  Known gap.

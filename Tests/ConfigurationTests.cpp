@@ -130,5 +130,26 @@ void outputFilters(){
         }
     }
 }
+// At 1x the oscillator runs at the host rate. MIDI 122 to 127 (9.4 to
+// 12.5 kHz) lie above .18 of 48 kHz and below the PolyBLEP's own bound of
+// half the rate, so each plays its own pitch: the strongest line of the
+// output spectrum (Hann-windowed DFT scanned over 4-20 kHz) is the note's.
+void topNotesAt1x(){
+    constexpr double fs=48000;
+    for(int note:{122,124,127}){
+        ceres::Synth s(fs,50);require(s.configure(1,1),"1x configuration");
+        ceres::Patch p;p.boardPitchTolerance=p.driftCents=0;s.setPatch(p);
+        s.noteOn(note);advance(s,4800);
+        std::vector<double> x(9600);
+        for(std::size_t n=0;n<x.size();++n)x[n]=s.process()*(.5-.5*std::cos(2*pi*n/x.size()));
+        auto power=[&](double hz){std::complex<double> z{};for(std::size_t n=0;n<x.size();++n)z+=x[n]*std::polar(1.,-2*pi*hz*n/fs);return std::norm(z);};
+        double peak=4000,best=0;
+        for(double hz=4000;hz<=20000;hz+=5){const double e=power(hz);if(e>best){best=e;peak=hz;}}
+        for(double hz=peak-5,top=peak+5;hz<=top;hz+=.1){const double e=power(hz);if(e>best){best=e;peak=hz;}}
+        const double expected=440*std::exp2((note-69)/12.);
+        near(1200*std::log2(peak/expected),0,1,"a note above .18 of the rate plays its own pitch at 1x");
+        std::printf("MIDI %d at 1x, 48 kHz: %.1f Hz (expected %.1f Hz)\n",note,peak,expected);
+    }
 }
-int main(){configuration();voices();spreadCentredOnTheVoices();clockAndCoefficients();outputFilters();std::puts("PASS configuration: 1/4/16 voices, centred spread, real1/2/4x clocks, lifecycle and independent output-filter delay/response");}
+}
+int main(){configuration();voices();spreadCentredOnTheVoices();clockAndCoefficients();outputFilters();topNotesAt1x();std::puts("PASS configuration: 1/4/16 voices, centred spread, real1/2/4x clocks, lifecycle and independent output-filter delay/response");}
