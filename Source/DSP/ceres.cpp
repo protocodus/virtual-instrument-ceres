@@ -477,25 +477,12 @@ std::array<double,4> envelopeCoefficients(double fs, double attack, double decay
             protocodus::dsp::math::Exp(-protocodus::dsp::math::Log(1000.0)/(fs*release)),currentStep};
 }
 
-// Platform-independent SplitMix64 generator via ProtocodusDSP::math::Random.
-// Inverting SplitMix64 at construction preserves the legacy internal state
-// sequence (`state = seed ? seed : 1`) and 53-bit uniform grid, so saved
-// session seeds, kFixedUnit 20261017, board tolerances, initial oscillator
-// phases, and Skip(n) remain bit-identical to 1.1.9.
+// Saved sessions supply the raw SplitMix64 counter, with zero mapped
+// to one. Keep the 1.1.9 half-open 53-bit grid and draw order for board
+// tolerances, initial oscillator phases and silent-voice catch-up.
 struct LegacyRandom {
-    static constexpr std::uint64_t invertSplitMix(std::uint64_t z) noexcept {
-        z ^= z >> 31;
-        z ^= z >> 62;
-        z *= UINT64_C(0x319642b2d24d8ec3);
-        z ^= z >> 27;
-        z ^= z >> 54;
-        z *= UINT64_C(0x96de1b173f119089);
-        z ^= z >> 30;
-        z ^= z >> 60;
-        return z;
-    }
     Random rng;
-    explicit LegacyRandom(std::uint64_t seed) noexcept : rng(invertSplitMix(seed ? seed : 1)) {}
+    explicit LegacyRandom(std::uint64_t seed) noexcept : rng(Random::FromState(seed ? seed : 1)) {}
     std::uint64_t Next() noexcept { return rng.Next(); }
     double Uniform() noexcept { return static_cast<double>(rng.Next() >> 11) * 0x1.0p-53; }
     double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
