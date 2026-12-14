@@ -36,7 +36,7 @@ using protocodus::dsp::math::TanhEstrin;
 using protocodus::dsp::oscillators::EdgeLevel;
 using protocodus::dsp::oscillators::PolyBlamp;
 using protocodus::dsp::oscillators::PolyBlep;
-using protocodus::dsp::oversampling::IntegerFactorDecimator;
+using protocodus::dsp::oversampling::Kaiser31;
 constexpr double pi = protocodus::dsp::math::kPi;
 // The Rack's toolchain compiles this file with -fno-builtin against the
 // SDK's own libc++, where std::abs, std::isfinite, std::copysign and
@@ -445,25 +445,12 @@ double effectiveRelease(double selected, double global) {
     return std::max(selected,global);
 }
 
-// Platform-independent SplitMix64 generator via ProtocodusDSP::math::Random.
-// Inverting SplitMix64 at construction preserves the legacy internal state
-// sequence (`state = seed ? seed : 1`) and 53-bit uniform grid, so saved
-// session seeds, kFixedUnit 20261017, board tolerances, initial oscillator
-// phases, and Skip(n) remain bit-identical to 1.1.9.
+// Saved sessions supply the raw SplitMix64 counter, with zero mapped
+// to one. Keep the 1.1.9 half-open 53-bit grid and draw order for board
+// tolerances, initial oscillator phases and silent-voice catch-up.
 struct LegacyRandom {
-    static constexpr std::uint64_t invertSplitMix(std::uint64_t z) noexcept {
-        z ^= z >> 31;
-        z ^= z >> 62;
-        z *= UINT64_C(0x319642b2d24d8ec3);
-        z ^= z >> 27;
-        z ^= z >> 54;
-        z *= UINT64_C(0x96de1b173f119089);
-        z ^= z >> 30;
-        z ^= z >> 60;
-        return z;
-    }
     Random rng;
-    explicit LegacyRandom(std::uint64_t seed) noexcept : rng(invertSplitMix(seed ? seed : 1)) {}
+    explicit LegacyRandom(std::uint64_t seed) noexcept : rng(Random::FromState(seed ? seed : 1)) {}
     std::uint64_t Next() noexcept { return rng.Next(); }
     double Uniform() noexcept { return static_cast<double>(rng.Next() >> 11) * 0x1.0p-53; }
     double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
@@ -1314,28 +1301,17 @@ struct Oscillator {
 // EdgeLevel is ProtocodusDSP/Oscillators/Blep.h's minimum-phase 3-tap
 // 1/sinc^2 compensator for 2-sample PolyBLEP/PolyBLAMP roll-off.
 
-// Symmetric odd-tap Kaiser-windowed sinc FIR decimator (249 taps at 4x / 125 at
-// 2x) preserving the exact 31-host-sample group delay across 2x and 4x.
-// Passband to 20 kHz, and nothing folds into it, from a 44.1 kHz host up: the
-// transition runs from 20 kHz to fs-20 kHz, centred on fs/2 at every rate, so
-// the cutoff is .5 of the output rate, and at 44.1 kHz it is 4.1/44.1 of the
-// output rate wide. Kaiser's formulas (J. F. Kaiser, "Nonrecursive digital
-// filter design using the I0-sinh window function", ISCAS 1974) give that
-// transition over the kernel's 2*31 output samples A = 8 + 2.285*dw*(N-1) =
-// 90.8 dB and beta = .1102*(A-8.7) = 9.04. Measured on the kernel at 44.1 kHz:
-// 20 kHz within .001 dB, and the fold into 0-20 kHz -90.6 dB (-96 dB at 48 kHz).
-// Owner's choice by ear, 2026-12-10 (Docs/decisions.md).
-constexpr double outputTransition=(44100.-2*20000.)/44100.;
-constexpr double outputAttenuation=8+2.285*(2*pi*outputTransition)*(2*Synth::outputLatency);
-constexpr double outputBeta=.1102*(outputAttenuation-8.7);
+// Keep the full 20 kHz passband chosen by ear (Docs/decisions.md,
+// 2026-12-10). The separate 1x delay must align with both FIRs.
+static_assert(Synth::outputLatency == Kaiser31::kHostDelay);
 struct OutputRate {
-    IntegerFactorDecimator<62, 4> four;
-    IntegerFactorDecimator<62, 2> two;
+    Kaiser31::Decimator<4> four;
+    Kaiser31::Decimator<2> two;
     std::array<double,Synth::outputLatency+1> delay{};
     unsigned cursor=0;
     OutputRate() noexcept {
-        four.PrepareSymmetric(4, Synth::outputLatency, outputBeta, 0.5);
-        two.PrepareSymmetric(2, Synth::outputLatency, outputBeta, 0.5);
+        Kaiser31::Prepare(four, 4);
+        Kaiser31::Prepare(two, 2);
     }
     CERES_ALWAYS_INLINE void push(double value,unsigned factor) {
         if(factor==4)four.Push(value);
