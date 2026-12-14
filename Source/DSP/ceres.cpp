@@ -1,6 +1,7 @@
 #include "ceres.hpp"
 #include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "ProtocodusDSP/Envelopes/AnalogAdsr.h"
 #include "ProtocodusDSP/Filters/AnalogFilter.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
@@ -22,6 +23,8 @@
 namespace ceres {
 namespace {
 using protocodus::dsp::control::LinearRamp;
+using protocodus::dsp::envelopes::AnalogAdsr;
+using protocodus::dsp::envelopes::AnalogAdsrCoefficients;
 using protocodus::dsp::filters::OtaSvf;
 using OtaNetwork = protocodus::dsp::filters::OtaSvfNetwork;
 using protocodus::dsp::math::Double2;
@@ -424,23 +427,6 @@ Patch validatePatch(const Patch& patch) {
     return validated;
 }
 
-double logSinh(double x) {
-    constexpr double ln2=protocodus::dsp::math::kLn2;
-    if (x>20) return x-ln2+protocodus::dsp::math::Log1p(-protocodus::dsp::math::Exp(-2*x));
-    if (x<.001) {
-        const double x2=x*x;
-        return protocodus::dsp::math::Log(x)+protocodus::dsp::math::Log1p(x2/6+x2*x2/120);
-    }
-    return protocodus::dsp::math::Log(protocodus::dsp::math::Sinh(x));
-}
-
-double asinhExp(double x) {
-    constexpr double ln2=protocodus::dsp::math::kLn2;
-    if (x>20) return x+ln2;
-    if (x < -20) return protocodus::dsp::math::Exp(x);
-    return protocodus::dsp::math::Asinh(protocodus::dsp::math::Exp(x));
-}
-
 double effectiveRelease(double selected, double global) {
     // SUB selects min(selected release CV, global SUS) for both RA and RF
     // (CS-50 service2 PDF6/printed8; Guide PDF70/printed61). Under a common
@@ -457,24 +443,6 @@ double effectiveRelease(double selected, double global) {
     // SUSTAIN lever, is a C-10K taper (SM2 p.27) whose curve is unpublished.
     // A zero engineering time is a bypass, not literal electrical SUS=10V.
     return std::max(selected,global);
-}
-
-std::array<double,4> envelopeCoefficients(double fs, double attack, double decay,
-                                        double release, double headroom, double saturation) {
-    // First element is the incremental fraction, not 1 minus a rounded
-    // exp(). log1p/expm1 preserve the near-linear large-headroom limit.
-    double currentStep=0;
-    if (saturation>0) {
-        const double end=headroom/saturation;
-        // For large arguments both log(sinh) terms have the same -log(2)
-        // offset. Subtract their known separation to avoid cancellation.
-        const double normalizedRate=end>20 ? 1/saturation
-            : logSinh((1+headroom)/saturation)-logSinh(end);
-        currentStep=normalizedRate/(fs*attack);
-    }
-    return {-protocodus::dsp::math::Expm1(-protocodus::dsp::math::Log1p(1/headroom)/(fs*attack)),
-            protocodus::dsp::math::Exp(-protocodus::dsp::math::Log(1000.0)/(fs*decay)),
-            protocodus::dsp::math::Exp(-protocodus::dsp::math::Log(1000.0)/(fs*release)),currentStep};
 }
 
 // Platform-independent SplitMix64 generator via ProtocodusDSP::math::Random.
@@ -661,7 +629,7 @@ struct BoardTolerance {
     // Static cutoffs at middle C (boardCutoff): the patch's when off.
     double hpCutoff=0, lpCutoff=0, hpBrilliance=0, lpBrilliance=0;
     double ampPeak=1, ampFloor=0, ampSustained=1, ampEnvelopeGain=1, sineGain=1;
-    std::array<double,4> filterCoefficients{}, ampCoefficients{};
+    AnalogAdsrCoefficients filterCoefficients{}, ampCoefficients{};
     // trims keeps the first stream's order, so a seed keeps the boards it
     // had; everything added since draws from more, in this order.
     void draw(LegacyRandom& trims, LegacyRandom& more) {
@@ -1095,61 +1063,8 @@ struct RingCarrierCoupling {
 // (ln((v+.02)/.02) RC from v) instead of approaching it exponentially.
 // Sibling alignment evidence for a shared board, not a CS-50 measurement.
 // The VCF-EG is nulled to 0 +/-.01V (VR18, p.37) and keeps no floor.
-constexpr double ampEnvelopeFloor=-.2/10;
-struct Envelope {
-    enum Stage { Idle, Attack, Decay, Sustain, Release } stage = Idle;
-    double voltage = 0;
-    bool gate = false;
-    void on() { gate = true; stage = Attack; }
-    void off() { gate = false; if (stage != Idle) stage = Release; }
-    // The attack, with its optional saturation law, stays out of line so
-    // that the path every held or released board takes each sample, one
-    // multiply-add and a settle test, inlines into the voice loop (the
-    // nine-argument function did not, and its call cost more than its body).
-    CERES_ALWAYS_INLINE double advance(double initial, double peak, double sustained,
-                   double headroom, double saturation, double attackIncrement, double currentStep,
-                   double decayCoefficient, double releaseCoefficient) {
-        if (stage == Attack)
-            return attack(initial, peak, headroom, saturation, attackIncrement, currentStep);
-        // Key-off keeps IL/RT selected (Guide pp.43–44): an idle board is
-        // still a connected capacitor, not a reset switch. Continue the
-        // existing release law if its target moves; Idle remains an audio
-        // bookkeeping state. The physical post-settling rate is unmeasured.
-        if (stage == Decay || stage == Sustain) {
-            if (voltage == sustained) { stage = Sustain; return voltage; }
-            voltage = sustained + (voltage - sustained) * decayCoefficient;
-            if (inlineAbs(voltage - sustained) < 1e-7) { voltage = sustained; stage = Sustain; }
-        } else {
-            if (voltage == initial) { stage = Idle; return voltage; }
-            voltage = initial + (voltage - initial) * releaseCoefficient;
-            if (inlineAbs(voltage - initial) < 1e-7) { voltage = initial; stage = Idle; }
-        }
-        return voltage;
-    }
-    CERES_NOINLINE double attack(double initial, double peak, double headroom, double saturation,
-                  double attackIncrement, double currentStep) {
-        const double span = std::max(1e-9, inlineAbs(peak - initial));
-        const double target = peak + headroom * span;
-        if (saturation>0 && voltage<peak) {
-            // Optional differential-pair/current-limit approximation:
-            // dv/dt = k*Vs*tanh((target-v)/Vs). Integrating gives
-            // log(sinh(y_next)) = log(sinh(y)) - k*dt, y=(target-v)/Vs.
-            // k is normalized so a full IL->peak attack retains its
-            // requested duration. This is a model experiment, not an
-            // identified IG00151 transistor/current-limit parameter.
-            const double vs=saturation*span;
-            const double y=(target-voltage)/vs;
-            const double nextLog=logSinh(y)-currentStep;
-            const double increment=(y>20 && nextLog>20)
-                ? currentStep : y-asinhExp(nextLog);
-            voltage+=vs*increment;
-        } else {
-            voltage += (target - voltage) * attackIncrement;
-        }
-        if (voltage >= peak) { voltage = peak; stage = gate ? Decay : Release; }
-        return voltage;
-    }
-};
+// The RC capacitor envelope engine itself comes from ProtocodusDSP/Envelopes/AnalogAdsr.h.
+constexpr double ampEnvelopeFloor = AnalogAdsr::kDefaultSilenceFloor;
 
 // PolyBlep / PolyBlamp come from ProtocodusDSP/Oscillators/Blep.h.
 
@@ -1749,7 +1664,7 @@ struct Synth::Impl {
         FilterChain filters;
         // Physical board capacitor histories persist across allocation and Idle.
         OutputCoupling filteredCoupling, commonCoupling;
-        Envelope amp, filter;
+        AnalogAdsr amp, filter;
         double filterEnvelope = 0; // this sample's VCF EG output
         BoardTolerance board;
         // The board's pitch residual excludes free-running drift/vibrato.
@@ -1779,7 +1694,7 @@ struct Synth::Impl {
     // outputCouplingTau at the internal rate: CP3, CP4, bus, line.
     std::array<OutputCoupling::Coefficients,4> couplingCoefficients{};
     double pressureCoefficient = 0, velocityCoefficient = 0, driftCoefficient = 0, vcaControlCoefficient = 0;
-    std::array<double,4> ampCoefficients{}, filterCoefficients{};
+    AnalogAdsrCoefficients ampCoefficients{}, filterCoefficients{};
     double hpSourceBranches = 3, lastSub = 0;
     OtaNetwork hpFilterNetwork, lpFilterNetwork;
     // Eight equal pin7 networks reduce exactly to one common delta state
@@ -1826,8 +1741,8 @@ struct Synth::Impl {
     double externalPreamp = 0, externalPreampAlpha = 0, externalPreampSlewStep = 0;
     OutputCoupling externalCoupling;
     OutputCoupling::Coefficients externalSelectedCoefficients, externalOpenCoefficients;
-    Envelope ringEnvelope;
-    std::array<double,4> ringCoefficients{};
+    AnalogAdsr ringEnvelope;
+    AnalogAdsrCoefficients ringCoefficients{};
     double ringPhase = 0, ringCarrier = 0, ringFrequency = 30;
     LinearRamp ringDepth;
     double cachedRingExp = 0, cachedRingFactor = 1;
@@ -1908,10 +1823,10 @@ struct Synth::Impl {
         hpSourceBranches=2+(patch.saw>0 ? 1:0)+(patch.pulse>0 ? 1:0);
         hpFilterNetwork.Configure(internalFs,hpSourceBranches/150e3,3/150e3);
         lpFilterNetwork.Configure(internalFs);
-        ampCoefficients = envelopeCoefficients(internalFs,patch.ampAttack,
+        ampCoefficients = AnalogAdsrCoefficients::Design(internalFs,patch.ampAttack,
             patch.ampDecay,effectiveRelease(patch.ampRelease,patch.globalRelease),
             patch.ampAttackHeadroom,patch.ampAttackSaturation);
-        filterCoefficients = envelopeCoefficients(internalFs,patch.filterAttack,
+        filterCoefficients = AnalogAdsrCoefficients::Design(internalFs,patch.filterAttack,
             patch.filterDecay,effectiveRelease(patch.filterRelease,patch.globalRelease),
             patch.filterAttackHeadroom,patch.filterAttackSaturation);
         // Direct CS-50 PRA 2DT divider: +15V through 6.8k, 3.3k to ground.
@@ -1919,7 +1834,7 @@ struct Synth::Impl {
         // T60 (the CS-80 procedure's 5V trim point, fixed-100k slope
         // assumption; see ceres.hpp). This fixed key-off return is separate
         // from the M-board global SUS.
-        ringCoefficients=envelopeCoefficients(internalFs,patch.ringAttack,
+        ringCoefficients=AnalogAdsrCoefficients::Design(internalFs,patch.ringAttack,
             patch.ringDecay,ringDecaySeconds(ringReleaseVolts),.01,0);
         updateBoardScales();
     }
@@ -1962,13 +1877,13 @@ struct Synth::Impl {
             board.ampCoefficients=ampCoefficients;
             if (time>0) {
                 const auto& f=board.filterTimeLog;
-                board.filterCoefficients=envelopeCoefficients(internalFs,
+                board.filterCoefficients=AnalogAdsrCoefficients::Design(internalFs,
                     patch.filterAttack*BoardTolerance::timeFactor(f,patch.filterAttack,time),
                     patch.filterDecay*BoardTolerance::timeFactor(f,attack(patch.filterDecay),time),
                     filterRelease*BoardTolerance::timeFactor(f,attack(filterRelease),time),
                     patch.filterAttackHeadroom,patch.filterAttackSaturation);
                 const auto& a=board.ampTimeLog;
-                board.ampCoefficients=envelopeCoefficients(internalFs,
+                board.ampCoefficients=AnalogAdsrCoefficients::Design(internalFs,
                     patch.ampAttack*BoardTolerance::timeFactor(a,patch.ampAttack,time),
                     patch.ampDecay*BoardTolerance::timeFactor(a,attack(patch.ampDecay),time),
                     ampRelease*BoardTolerance::timeFactor(a,attack(ampRelease),time),
@@ -1987,7 +1902,7 @@ struct Synth::Impl {
     // A board's key goes up: its EGs release, and the KAS notes the order.
     void keyUp(Voice& v) {
         if (v.amp.gate) v.keyOffOrder=++age;
-        v.amp.off(); v.filter.off();
+        v.amp.NoteOff(); v.filter.NoteOff();
     }
     void followFreeKeys() {
         if (patch.sustainMode==2)
@@ -2003,7 +1918,7 @@ struct Synth::Impl {
             physicalKeyPresses==std::numeric_limits<std::size_t>::max()) return false;
         ticket=nextPress[pitch]++;
         ++count; ++physicalKeyPresses;
-        if (wasEmpty) ringEnvelope.on();
+        if (wasEmpty) ringEnvelope.NoteOn();
         return true;
     }
     bool keyOff(int note,std::uint32_t& ticket) {
@@ -2012,12 +1927,12 @@ struct Synth::Impl {
         if (!count) return false;
         ticket=firstPress[pitch]++;
         --count; --physicalKeyPresses;
-        if (!physicalKeyPresses) ringEnvelope.off();
+        if (!physicalKeyPresses) ringEnvelope.NoteOff();
         return true;
     }
     void keysOff() {
         physicalKeys.fill(0); firstPress.fill(0); nextPress.fill(0);
-        physicalKeyPresses=0; ringEnvelope.off();
+        physicalKeyPresses=0; ringEnvelope.NoteOff();
     }
     // CPU only, not a circuit stage. With every VCA closed (its floor sits
     // below zero, so an idle board passes nothing), the output is the
@@ -2031,12 +1946,12 @@ struct Synth::Impl {
     // a note played a little earlier or later would.
     static constexpr float restLevel=0x1p-24f;
     bool canRest() const {
-        if (physicalKeyPresses || ringEnvelope.stage!=Envelope::Idle || levelsMoving) return false;
+        if (physicalKeyPresses || ringEnvelope.stage!=AnalogAdsr::Stage::Idle || levelsMoving) return false;
         if (externalTarget!=0 || externalPreamp!=0 || inlineAbs(externalCoupling.filter.s)>1e-9) return false;
         for (unsigned i=0; i<std::max(voiceLimit,Synth::voiceCount); ++i) {
             const auto& v=voices[i];
-            if (v.held || v.pedalHeld || v.amp.stage!=Envelope::Idle || v.amp.voltage>0 ||
-                v.filter.stage!=Envelope::Idle) return false;
+            if (v.held || v.pedalHeld || v.amp.stage!=AnalogAdsr::Stage::Idle || v.amp.voltage>0 ||
+                v.filter.stage!=AnalogAdsr::Stage::Idle) return false;
             // A released board's key CV keeps gliding toward the last key, and
             // its next note glides on from wherever it got to.
             if (patch.glideMode!=0 && v.glideReady && (v.glideCode!=lastAssignedKey ||
@@ -2187,8 +2102,7 @@ struct Synth::Impl {
     CERES_ALWAYS_INLINE void advanceRingCarrier(double dt) {
         // The carrier uses the physical matched upper-BJT steering law at the
         // pins 7-8 carrier (see ringSteering).
-        const double ringControl=ringEnvelope.advance(0,1,0,.01,0,
-            ringCoefficients[0],0,ringCoefficients[1],ringCoefficients[2]);
+        const double ringControl=ringEnvelope.Advance(0,1,0,ringCoefficients);
         // Digital control dezippering only: retain the physical EG trajectory,
         // free carrier phase and frequency cap. Static configured patches use
         // the exact target, including at startup; no invented analog RC.
@@ -2238,16 +2152,13 @@ struct Synth::Impl {
     // envelope tolerance is off).
     CERES_ALWAYS_INLINE void advanceBoardControls(Voice& v) {
         v.velocityValue+=(v.velocity-v.velocityValue)*velocityCoefficient;
-        const auto& egf=v.board.filterCoefficients;
-        v.filterEnvelope = v.filter.advance(patch.filterInitial,patch.filterPeak,0,
-            patch.filterAttackHeadroom,patch.filterAttackSaturation,egf[0],egf[3],egf[1],egf[2]);
+        v.filterEnvelope = v.filter.Advance(patch.filterInitial,patch.filterPeak,0,v.board.filterCoefficients);
     }
     // Each board's VCA-EG times, peak and floor (see BoardTolerance; the
     // shared values when the envelope tolerance is off).
     CERES_ALWAYS_INLINE double advanceAmpEnvelope(Voice& v) {
-        const auto& ega=v.board.ampCoefficients;
-        return std::max(0.0,v.amp.advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
-            patch.ampAttackHeadroom,patch.ampAttackSaturation,ega[0],ega[3],ega[1],ega[2]));
+        return std::max(0.0,v.amp.Advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
+            v.board.ampCoefficients));
     }
     // One internal sample with the audio path paused (processSilently(), and
     // at rest): everything a later note reads advances exactly as in
@@ -2657,9 +2568,9 @@ void Synth::setPatch(const Patch& patch) {
         impl_->effectiveLpResonance=validated.lpResonance;
         impl_->commonVcaGain=impl_->vcaControl=validated.ampLevel;
         for (auto& voice : impl_->voices) {
-            if (voice.filter.stage == Envelope::Idle) voice.filter.voltage = voice.filterEnvelope = validated.filterInitial;
+            if (voice.filter.stage == AnalogAdsr::Stage::Idle) voice.filter.voltage = voice.filterEnvelope = validated.filterInitial;
             // ... and an idle VCA EG at its board's floor (VR17).
-            if (voice.amp.stage == Envelope::Idle) voice.amp.voltage = voice.board.ampFloor;
+            if (voice.amp.stage == AnalogAdsr::Stage::Idle) voice.amp.voltage = voice.board.ampFloor;
         }
     } else impl_->retargetLevels();
 }
@@ -2713,7 +2624,7 @@ void Synth::noteOn(int note, double velocity) {
     // it does not re-gate their VCF/VCA or reset any oscillator/filter state.
     state.followFreeKeys();
     const bool silent=replacing ? selected->assignedSilent
-        : selected->amp.stage==Envelope::Idle || selected->amp.voltage<=0;
+        : selected->amp.stage==AnalogAdsr::Stage::Idle || selected->amp.voltage<=0;
     selected->assignedAt=state.hostSamples+1; selected->assignedSilent=silent;
     selected->note = selected->keyNote = note;
     selected->velocity = clamp(velocity,0,1);
@@ -2721,7 +2632,7 @@ void Synth::noteOn(int note, double velocity) {
     selected->pressTicket=ticket;
     selected->held = true; selected->pedalHeld = false;
     selected->age = ++state.age;
-    selected->amp.on(); selected->filter.on();
+    selected->amp.NoteOn(); selected->filter.NoteOn();
 }
 void Synth::noteOff(int note) {
     if (note<0 || note>127) return;
@@ -2797,7 +2708,7 @@ unsigned Synth::polyphony() const noexcept {return impl_->voiceLimit;}
 unsigned Synth::oversamplingFactor() const noexcept {return impl_->rateFactor;}
 std::size_t Synth::activeVoices() const {
     return static_cast<std::size_t>(std::count_if(impl_->voices.begin(),impl_->voices.begin()+impl_->voiceLimit,
-        [](const auto& v) { return v.amp.stage != Envelope::Idle; }));
+        [](const auto& v) { return v.amp.stage != AnalogAdsr::Stage::Idle; }));
 }
 double Synth::sampleRate() const { return impl_->fs; }
 void Synth::externalInput(double sample) noexcept {
@@ -2945,20 +2856,19 @@ std::vector<double> envelopeTrace(double fs,const Patch& supplied,bool filter,
     const double headroom=filter ? patch.filterAttackHeadroom : patch.ampAttackHeadroom;
     const double saturation=filter ? patch.filterAttackSaturation : patch.ampAttackSaturation;
     const auto coefficients=filter
-        ? envelopeCoefficients(fs,patch.filterAttack,patch.filterDecay,
+        ? AnalogAdsrCoefficients::Design(fs,patch.filterAttack,patch.filterDecay,
             effectiveRelease(patch.filterRelease,patch.globalRelease),headroom,saturation)
-        : envelopeCoefficients(fs,patch.ampAttack,patch.ampDecay,
+        : AnalogAdsrCoefficients::Design(fs,patch.ampAttack,patch.ampDecay,
             effectiveRelease(patch.ampRelease,patch.globalRelease),headroom,saturation);
-    Envelope envelope; envelope.voltage=initial;
+    AnalogAdsr envelope; envelope.voltage=initial;
     std::vector<double> result(frames);
     std::size_t nextGate=0;
     for (std::size_t i=0; i<frames; ++i) {
         while (nextGate<gates.size() && gates[nextGate].frame==i) {
-            if (gates[nextGate].on) envelope.on(); else envelope.off();
+            if (gates[nextGate].on) envelope.NoteOn(); else envelope.NoteOff();
             ++nextGate;
         }
-        result[i]=envelope.advance(initial,peak,sustained,headroom,saturation,
-            coefficients[0],coefficients[3],coefficients[1],coefficients[2]);
+        result[i]=envelope.Advance(initial,peak,sustained,coefficients);
     }
     return result;
 }
