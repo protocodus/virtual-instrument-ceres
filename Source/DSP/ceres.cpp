@@ -1709,7 +1709,8 @@ struct Synth::Impl {
     // pink in the prose), not an invented ideal1/f filter. SM2 p.8 (PN3):
     // the FUNCTION switch puts N on SUI, a buffer with100k to ground, so the
     // RC sees22k||100k (pole88.26Hz) and a100/122 divider.
-    double subNoiseMemory = 0, subNoiseG = 0, lastSubNoise = 0;
+    protocodus::dsp::filters::OnePole subNoiseFilter{};
+    double lastSubNoise = 0;
     // SUB-EXT: the host input (held between calls), the previous host value
     // and the interpolated value for this internal step; the coupling
     // capacitor between the EXT preamp and EXO/SUI.
@@ -1775,7 +1776,7 @@ struct Synth::Impl {
         vcaControlCoefficient = -protocodus::dsp::math::Expm1(-1/(internalFs*(100e3*.01e-6)));
         qControlCoefficient=-protocodus::dsp::math::Expm1(-1/(internalFs*qControlTau));
         stiCoefficient=-protocodus::dsp::math::Expm1(-1/(internalFs*wscSineInputTau));
-        subNoiseG=1/(2*internalFs*subNoiseResistance*.1e-6);
+        subNoiseFilter.SetPrewarped(1/(2*internalFs*subNoiseResistance*.1e-6));
         for (unsigned i=0;i<4;++i)
             couplingCoefficients[i]=OutputCoupling::Coefficients(outputCouplingTau[i],internalFs);
         pickupCoefficients=OutputCoupling::Coefficients(pickupCouplingTau,limiterRate);
@@ -1979,7 +1980,8 @@ struct Synth::Impl {
         pedal = false; busCoupling={}; lineCoupling={};
         physicalKeys.fill(0); firstPress.fill(0); nextPress.fill(0);
         physicalKeyPresses=0; lastAssignedKey=60;
-        subNoiseMemory=lastSubNoise=limiterInput=limiterOutput=0; pickupCoupling={};
+        subNoiseFilter.Reset();
+        lastSubNoise=limiterInput=limiterOutput=0; pickupCoupling={};
         externalTarget=externalPrevious=externalNow=externalPreamp=0; externalCoupling={};
         limiterRandom=LegacyRandom(seed^0xd1b54a32d192ed03ULL); ringEnvelope={}; ringPhase=ringCarrier=0;
         ringFrequency=patch.ringRate; ringWetCoupling={}; ringSignalCoupling={};
@@ -2236,8 +2238,7 @@ struct Synth::Impl {
                 limiterSum+=limiterOutput;
             }
             noise=limiterSum/limiterSteps;
-            subNoise=(subNoiseMemory+subNoiseG*noise)/(1+subNoiseG);
-            subNoiseMemory=2*subNoise-subNoiseMemory;
+            subNoise=subNoiseFilter.Low(noise);
             lastSubNoise=subNoise*subNoiseRail;
         } else {
             random.Skip(1);
