@@ -12,6 +12,7 @@
 #include "ProtocodusDSP/Math/WrightOmega.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
+#include "ProtocodusDSP/Waveshapers/PolyAdaa.h"
 
 #include <algorithm>
 #include <array>
@@ -258,8 +259,8 @@ constexpr double ringPinOneVolts=ringBusVolts*ringSignalDivider;
 // 1e-5 of u, where the remaining error is third order: at most three tanh
 // evaluations land within 4e-16 of the exact split anywhere up to +/-20V at
 // pin 1, one or two at playing levels.
-inline double ringSignalPair(double signal) {
-    if (signal == 0.0) return 0.0;
+inline double ringSignalPairExact(double signal) noexcept {
+    if (!inlineFinite(signal) || signal == 0.0) return 0.0;
     constexpr double a=2*ringThermalVoltage, b=ringBiasCurrent*470, c=a+b;
     constexpr double k3=b/(3*c), k5=b*(3*b-2*a)/(15*c*c);
     const double volts=ringPinOneVolts*signal, w=volts/c, w2=w*w;
@@ -288,6 +289,42 @@ inline double ringSignalPair(double signal) {
     }
     return split*c/ringPinOneVolts;
 }
+
+// Runtime branchless Chebyshev-polynomial evaluator for ringSignalPair using
+// ProtocodusDSP/Waveshapers/PolyAdaa.h (waveshapers::ChebyshevPoly).
+// Splits at |signal| = kCoreRange (11.0 bus units, past the 10.11 knee):
+// - |signal| <= 11.0: signal * coreRatio_(|signal|) fits f(x)/x to < 1e-13.
+// - |signal| >  11.0: tailValue_(2*(11.0/|signal|) - 1) fits the asymptote to < 1e-13.
+class RingSignalPairShaper {
+public:
+    static constexpr double kCoreRange = 11.0;
+    static constexpr double kFullScale = (2.0 * ringThermalVoltage + ringBiasCurrent * 470.0) / ringPinOneVolts;
+
+    void prepare() noexcept {
+        coreRatio_.Fit([](double x) noexcept {
+            return inlineAbs(x) < 1.0e-15 ? 1.0 : ringSignalPairExact(x) / x;
+        }, kCoreRange, 63, true);
+        tailValue_.Fit([](double u) noexcept {
+            const double s = 0.5 * (u + 1.0);
+            return s <= 1.0e-15 ? kFullScale : ringSignalPairExact(kCoreRange / s);
+        }, 1.0, 63, true);
+    }
+
+    CERES_ALWAYS_INLINE double process(double signal) const noexcept {
+        if (!inlineFinite(signal) || signal == 0.0)
+            return 0.0;
+        const double ax = inlineAbs(signal);
+        if (ax <= kCoreRange)
+            return signal * coreRatio_.Evaluate(ax);
+        const double u = 2.0 * (kCoreRange / ax) - 1.0;
+        const double bounded = protocodus::dsp::math::Min(tailValue_.Evaluate(u), kFullScale);
+        return inlineCopysign(bounded, signal);
+    }
+
+private:
+    protocodus::dsp::waveshapers::ChebyshevPoly<63> coreRatio_{};
+    protocodus::dsp::waveshapers::ChebyshevPoly<63> tailValue_{};
+};
 } // namespace
 double ringSpeedHz(double vc1Volts) {
     return ringSpeedReferenceHz*protocodus::dsp::math::Exp2(ringSpeedOctavesPerVolt*(vc1Volts-5));
@@ -1728,6 +1765,7 @@ struct Synth::Impl {
     double ringSwitchGain=ringSteering(ringDifferentialDc);
     double ringSignalInput=0, ringSignalOutput=0;
     RingCarrierCoupling ringCarrierCoupling;
+    RingSignalPairShaper ringSignalPairShaper;
     OutputCoupling ringSignalCoupling, ringWetCoupling;
     OutputCoupling::Coefficients ringSignalCoefficients, ringWetCoefficients;
     double ringWetGain=ringModulatorGain*ringWetBufferGain();
@@ -1786,6 +1824,7 @@ struct Synth::Impl {
         ringSignalCoefficients=OutputCoupling::Coefficients(ringSignalCouplingTau,internalFs);
         ringWetCoefficients=OutputCoupling::Coefficients(ringWetCouplingTau,internalFs);
         ringCarrierCoupling.configure(internalFs);
+        ringSignalPairShaper.prepare();
         updateCoefficients();
     }
     void updateCoefficients() {
@@ -2500,7 +2539,7 @@ struct Synth::Impl {
         // the wet buffer are coupled through 10uF into 2.5k+10k (1.27Hz).
         // Both run even at mix 0, like the carrier network.
         ringSignalInput=ringSignalCoupling.process(bus,ringSignalCoefficients);
-        ringSignalOutput=ringSignalPair(ringSignalInput);
+        ringSignalOutput=ringSignalPairShaper.process(ringSignalInput);
         const double wet=ringWetGain*ringWetCoupling.process(ringSignalOutput*ringSwitchGain,ringWetCoefficients);
         // Explicit bypass avoids even a rounding change for old patches.
         const bool pedalOpen=expressionLevel.value>=1;
@@ -2772,6 +2811,11 @@ std::vector<double> ringCarrierResponse(double fs,const std::vector<double>& inp
 double ringSwitchingResponse(double differentialVolts) {
     if(!inlineFinite(differentialVolts))throw std::invalid_argument("Nonfinite carrier differential voltage");
     return ringSteering(differentialVolts);
+}
+double ringSignalPairResponse(double signal) {
+    RingSignalPairShaper shaper;
+    shaper.prepare();
+    return shaper.process(signal);
 }
 double outputPreampResponse(double volts,double volume) {
     if(!inlineFinite(volts)||!inlineFinite(volume))throw std::invalid_argument("Nonfinite output preamp probe");
