@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Math/WrightOmega.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 
@@ -1458,13 +1459,13 @@ constexpr double fhBusLoad=(39e3+hpCutoffNode)/4, flBusLoad=(39e3+lpCutoffNode)/
 // V + Vd(V/rl) = 10*travel, rl being the 10k beside the R7 load.
 double panelCutoffBus(double travel,double load) {
     const double source=presetSupply*travel, rl=presetLoad*load/(presetLoad+load);
-    // V + Vd(V/rl) rises monotonically from 0 at V=0; bisect it onto source.
-    double low=0, high=source;
-    for (int i=0;i<64;++i) {
-        const double mid=.5*(low+high);
-        (mid+presetDiodeVt*protocodus::dsp::math::Log1p(mid/(rl*presetDiodeIs))<source ? low : high)=mid;
-    }
-    return .5*(low+high);
+    // V + Vd(V/rl) = source; solve in closed form via y + ln(y) = v with
+    // y = (V + rl*Is)/Vt.
+    if (!(source>0)) return source<=0 ? 0.0 : source;
+    const double i0=rl*presetDiodeIs;
+    const double v=presetDiodeVt*protocodus::dsp::math::WrightOmega(
+        (source+i0)/presetDiodeVt+protocodus::dsp::math::Log(i0/presetDiodeVt))-i0;
+    return v<0.0 ? 0.0 : v;
 }
 double panelCutoffHz(double travel,double load) {
     if (!inlineFinite(travel)) return std::numeric_limits<double>::quiet_NaN();
@@ -1492,12 +1493,14 @@ double loadedPresetPin(double ideal,double load,double loadReturn) {
     const double rl=presetLoad*load/(presetLoad+load);
     const double vl=loadReturn*presetLoad/(presetLoad+load);
     if (ideal<=0) return vl;
-    const double share=rl/(presetLoad*(presetSupply/ideal-1)+rl);
-    double pin=vl+(presetSupply-vl-.5)*share;
-    // Each pass scales the error by Vd's slope over Rs+rl, under 1%.
-    for (int i=0;i<8;++i)
-        pin=vl+(presetSupply-vl-presetDiodeVt*protocodus::dsp::math::Log((pin-vl)/(rl*presetDiodeIs)))*share;
-    return pin;
+    const double rs=ideal>=presetSupply ? 0.0 : presetLoad*(presetSupply/ideal-1);
+    const double share=rl/(rs+rl);
+    // (pin - vl)/share + Vt*ln((pin - vl)/(rl*Is)) = S - vl;
+    // solve via y + ln(y) = v with y = (pin - vl)/(share*Vt).
+    const double k=share*presetDiodeVt;
+    const double u=k*protocodus::dsp::math::WrightOmega(
+        (presetSupply-vl)/presetDiodeVt+protocodus::dsp::math::Log((rl*presetDiodeIs)/k));
+    return vl+(u<0.0 ? 0.0 : u);
 }
 double tabletCutoffSeriesResistance(double cutoffHz,double load,bool hp,double hpEnvScale,double lpEnvScale) {
     if (inlineAbs(hpEnvScale-leverOctavesPerVolt*39/220)>1e-5 ||
@@ -1516,74 +1519,39 @@ double tabletCutoffSeriesResistance(double cutoffHz,double load,bool hp,double h
     return 0;
 }
 struct CutoffBus {
-    double source=0, rest=0, restCurrent=0, rl=0, rLoop=0, jScale=1, gain=0;
-    double current=0, lastLift=0, shift=0;
-    // The current-only terms of the last Newton step: Vd(I) in log1p form and
-    // the slope 1+Vt/(rLoop(Is+I)). A settled final step often leaves I bit for
-    // bit unchanged (45% of the demos' solves), and the next sample's first
-    // step then evaluates the same terms at the same I. Equal doubles of
-    // different bits are only +/-0, whose terms give the same step. rLoop
-    // changes only in configure().
-    // From one step to the next I moves by under 1e-5 of Is+I on nearly all
-    // the factory presets' steps (most often 1e-6..1e-8), so Vd's log1p is
-    // carried from the last one: log1p(I'/Is) = log1p(I/Is) + log1p(r) with
-    // r = (I'-I)/(Is+I), and log1p(r) = r - r^2/2 + r^3/3 to under 3e-21.
-    // Each hop rounds once, at most half an ulp of the term; an exact log1p
-    // every eight hops keeps that from accumulating past glibc's own error.
-    double termCurrent=0, termLog=0, termSlope=0;
-    unsigned termHops=0;
-    bool termsReady=false;
-    bool conducting=false, settled=true;
+    double rest=0, rl=0, rLoop=0, gain=0;
+    double v0=0, liftScale=0, lastLift=0, shift=0;
+    protocodus::dsp::math::WrightOmegaCache omegaCache{};
+    bool conducting=false;
     void configure(double cutoffHz, double node, double seriesResistance=0) {
         const double load=(39e3+node)/4;
         rl=presetLoad*load/(presetLoad+load);
         rLoop=rl+seriesResistance;
-        jScale=seriesResistance>0 ? rl/rLoop : 1;
         gain=1/(39e3*39e3*(1/39e3+1/node));
         const double gm=cutoffHz-filterFrequencyFloor;
         rest=gm>0 ? protocodus::dsp::math::Log2(gm/gmHzAtMiddleC)/leverOctavesPerVolt : 0;
         // Below the lever's 0V the patch has no PANEL source: the row follows
         // its lifts alone. (With no gm the shift moves nothing.)
         conducting=gm>0 && rest>=0;
-        restCurrent=conducting ? rest/rl : 0;
-        source=conducting ? rest+restCurrent*seriesResistance+presetDiodeVt*protocodus::dsp::math::Log1p(restCurrent/presetDiodeIs) : 0;
-        termsReady=false;
-        // A new rest: solve the next sample afresh from it.
+        const double restCurrent=conducting ? rest/rl : 0;
+        const double yRest=rLoop*(restCurrent+presetDiodeIs)/presetDiodeVt;
+        v0=conducting ? yRest+protocodus::dsp::math::Log(yRest) : 0;
+        liftScale=(rl*gain)/presetDiodeVt;
+        // A new rest: reset the Wright-omega tail cache and clear cached lift.
         reset();
     }
-    void reset() { current=restCurrent; lastLift=shift=0; settled=true; }
-    // Bus volts above the unlifted row, from the boards' summed lifts: Newton
-    // on the diode current I, I + J*rl/rLoop = (S - Vd(I))/rLoop, from the last
-    // sample's solution, so a moving lift takes a few steps and a held one none
-    // once settled; a step left unsettled carries on the next sample.
+    void reset() { lastLift=shift=0; omegaCache.Reset(); }
+    // Bus volts above the unlifted row, from the boards' summed lifts: solves
+    // I + J*rl/rLoop = (S - Vd(I))/rLoop in closed form via WrightOmegaFast
+    // with y = rLoop*(I + Is)/Vt, using omegaCache on the slowly varying tails.
     double update(double lift) {
         const double j=gain*lift;
         if (!conducting) return shift=j*rl;
-        if (lift==0) { current=restCurrent; lastLift=0; settled=true; return shift=0; }
-        if (lift==lastLift && settled) return shift;
-        settled=false;
-        const double jEff=j*jScale;
-        for (int step=0; step<16 && !settled; ++step) {
-            if (!termsReady || current!=termCurrent) {
-                const double r=termsReady && termHops<8
-                    ? (current-termCurrent)/(presetDiodeIs+termCurrent) : 1;
-                if (inlineAbs(r)<1e-5) {
-                    termLog+=r*(1-r*(.5-r*(1/3.)));
-                    ++termHops;
-                } else {
-                    termLog=protocodus::dsp::math::Log1p(current/presetDiodeIs);
-                    termHops=0;
-                }
-                termSlope=1+presetDiodeVt/(rLoop*(presetDiodeIs+current));
-                termCurrent=current;
-                termsReady=true;
-            }
-            const double g=current+jEff-(source-presetDiodeVt*termLog)/rLoop;
-            double next=current-g/termSlope;
-            if (next<=-presetDiodeIs) next=.5*(current-presetDiodeIs);
-            settled=inlineAbs(next-current)<=1e-14*(inlineAbs(next)+presetDiodeIs);
-            current=next;
-        }
+        if (lift==0) { lastLift=0; return shift=0; }
+        if (lift==lastLift) return shift;
+        const double v=v0-liftScale*lift;
+        const double w=protocodus::dsp::math::WrightOmegaFast(v,omegaCache);
+        const double current=(presetDiodeVt/rLoop)*w-presetDiodeIs;
         lastLift=lift;
         return shift=(current+j)*rl-rest;
     }
@@ -2915,11 +2883,12 @@ Patch preset(const std::string& name) {
     // A zero column has no matrix path at all and stays at ground.
     const auto presetPin=[](double ideal) {
         if (ideal<=0) return ideal;
-        double pin=ideal;
-        // Each pass moves the drop by under half a percent of the last.
-        for (int i=0;i<8;++i)
-            pin=ideal*(presetSupply-presetDiodeVt*protocodus::dsp::math::Log(pin/(presetLoad*presetDiodeIs)))/presetSupply;
-        return pin;
+        // pin*presetSupply/ideal + Vt*ln(pin/(presetLoad*Is)) = presetSupply;
+        // solve via y + ln(y) = v with y = pin*presetSupply/(ideal*Vt).
+        const double k=ideal*presetDiodeVt/presetSupply;
+        const double pin=k*protocodus::dsp::math::WrightOmega(
+            presetSupply/presetDiodeVt+protocodus::dsp::math::Log((presetLoad*presetDiodeIs)/k));
+        return pin<0.0 ? 0.0 : pin;
     };
     // Filter rows g-j are loaded beyond that 10k: g and i by R7's four 39k
     // cutoff branches (fhBusLoad, flBusLoad, with the PANEL lever law). The
@@ -3066,12 +3035,13 @@ Patch preset(const std::string& name) {
         // With the factory presets' zero global release, SUS never clamps.
         const auto releaseFollower = [](double lever) {
             constexpr double vbe=.67, ic=2e-3, vt=25.85e-3, beta=283;
-            double out=lever-vbe;
-            for (int i=0;i<8;++i) {
-                const double emitter=(out+15)/10e3;
-                out=lever-emitter/(beta+1)*11e3-(vbe+vt*protocodus::dsp::math::Log(emitter/ic));
-            }
-            return out;
+            constexpr double re=10e3, rEff=re+11e3/(beta+1);
+            // (out + 15)*rEff/re + vt*ln((out + 15)/(re*ic)) = lever + 15 - vbe;
+            // solve via y + ln(y) = v with y = (out + 15)*rEff/(re*vt).
+            const double w=protocodus::dsp::math::WrightOmega(
+                (lever+15.0-vbe)/vt+protocodus::dsp::math::Log(rEff*ic/vt));
+            const double out=(re*vt/rEff)*w-15.0;
+            return out<-15.0 ? -15.0 : out;
         };
         p.filterAttackHeadroom=p.ampAttackHeadroom=1/protocodus::dsp::math::Expm1(5.0);
         p.filterAttack=attackTime(cv[12]); p.filterDecay=decayTime(cv[13]); p.filterRelease=decayTime(releaseFollower(cv[14]));
