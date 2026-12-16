@@ -495,10 +495,6 @@ std::vector<double> ringCarrierResponse(double sampleRate,const std::vector<doub
 // Matched carrier-pair steering at25C, input in physical differential volts.
 // No source amplitude/DC offset is added by this pointwise diagnostic.
 double ringSwitchingResponse(double differentialVolts);
-// Signal-pair degenerated differential transfer at pin 1 (bus units):
-// ProtocodusDSP ChebyshevPoly approximation of the uA796 I5*(470+2re) law,
-// returning 0 on nonfinite inputs and bounded within +/- I5*(470+2re)/pinOne.
-double ringSignalPairResponse(double signal);
 // Normalized output-coupling sections at their actual processing rate
 // (4*hostRate in production), without the final line inversion or rail.
 // Stages: 0=CP3 filtered branch, 1=CP4 common voice, 2=four-voice bus,

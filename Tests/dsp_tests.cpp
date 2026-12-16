@@ -1303,66 +1303,6 @@ void ringSignalPairLaw() {
     }
 }
 
-void ringSignalPairChebyshevContract() {
-    static_assert(ceres::Synth::outputLatency == 31, "outputLatency contract must remain 31");
-    const double vt=1.380649e-23*298.15/1.602176634e-19;
-    const double beta=((8-.75)/7300.)/12e-6;
-    const double ra=1/(1/1000.+2/125470.);
-    const double rail=(15/390.+3*.75/10500.)/(1/390.+3/10500.+1/(2020.+ra));
-    const double i5=(rail-.75)/10500., re=vt/i5;
-    const double node=1/(1/470.+1/125000.+1/(beta*(470+2*re)));
-    const double others=1/(3/1e3+1/47e3);
-    const double pinOne=.5*(.6/.8)/.98*others/(1e3+others)*node/(330+node);
-    const double full=i5*(470+2*re)/pinOne;
-    const auto exact=[&](double signal) {
-        if(signal==0.0) return 0.0;
-        const double volts=pinOne*signal;
-        double lo=-1., hi=1.;
-        for(int i=0;i<200;++i) {
-            const double mid=.5*(lo+hi);
-            if(mid<=-1 || mid>=1) break;
-            (2*vt*std::atanh(mid)+mid*i5*470>volts ? hi : lo)=mid;
-        }
-        return .5*(lo+hi)*full;
-    };
-
-    require(ceres::ringSignalPairResponse(0.0)==0.0,"Zero maps to zero");
-    double worstRel=0.0;
-    for(int k=-600;k<=600;++k) {
-        const double x=k*0.05; // [-30, 30] across linear, knee, and asymptote
-        const double y=ceres::ringSignalPairResponse(x);
-        const double ref=exact(x);
-        require(std::isfinite(y),"ringSignalPairResponse must be finite across [-30, 30]");
-        require(std::abs(y)<=full,"ringSignalPairResponse must remain bounded by I5*(470+2re)/pinOne");
-        if(x!=0.0) {
-            const double rel=std::abs(y-ref)/std::max(1e-30,std::abs(ref));
-            worstRel=std::max(worstRel,rel);
-            require(rel<1e-6,"ChebyshevPoly ringSignalPair must agree within -120 dB across [-30, 30]");
-        }
-    }
-    for(double x:{1e-12,1e-9,1e-6,1e-3,10.999,11.0,11.001,50.0,360.0,1000.0}) {
-        const double pos=ceres::ringSignalPairResponse(x);
-        const double neg=ceres::ringSignalPairResponse(-x);
-        const double ref=exact(x);
-        require(std::isfinite(pos) && std::isfinite(neg),"Pointwise extreme finite");
-        require(pos==-neg,"Odd symmetry preserved");
-        require(std::abs(pos)<=full,"Bounded by full scale");
-        const double rel=std::abs(pos-ref)/std::max(1e-30,std::abs(ref));
-        worstRel=std::max(worstRel,rel);
-        require(rel<1e-6,"ChebyshevPoly ringSignalPair must agree within -120 dB on wide sweep");
-    }
-    for(double bad:{std::numeric_limits<double>::quiet_NaN(),
-                    std::numeric_limits<double>::infinity(),
-                    -std::numeric_limits<double>::infinity()}) {
-        const double y=ceres::ringSignalPairResponse(bad);
-        require(std::isfinite(y) && y==0.0,"Nonfinite ringSignalPair input safely returns 0");
-    }
-    for(double huge:{1e20,-1e20,1e300,-1e300}) {
-        const double y=ceres::ringSignalPairResponse(huge);
-        require(std::isfinite(y) && std::abs(y)<=full+1e-12,"Huge finite ringSignalPair input remains bounded");
-    }
-}
-
 void sustainKeyCvModes() {
     auto p=sinePatch();p.ampRelease=2;p.filterRelease=2;p.filterInitial=-1;p.filterPeak=2;
     p.hpCutoff=100;p.lpCutoff=1000;p.hpEnvelopeScale=.2;p.lpEnvelopeScale=.5;
@@ -1479,7 +1419,6 @@ int main() {
         ringEnvelopeAndKeyLedger(); std::cout<<"PASS ring RC timing, key ledger, legato/retrigger, bounds and panic\n";
         ringAudioAndFreeCarrier(); std::cout<<"PASS global ring sidebands, dry bypass, free carrier and reset\n";
         ringSignalPairLaw(); std::cout<<"PASS ring signal pair large-signal law at the aligned bus scale\n";
-        ringSignalPairChebyshevContract(); std::cout<<"PASS ring signal pair ChebyshevPoly equivalence (<-120 dB) and finite/bounded contract\n";
         sustainKeyCvModes(); std::cout<<"PASS Sustain I/II live key CV, shared VCO/filters, state continuity and MIDI pedal adaptation\n";
         restingWhenSilent(); std::cout<<"PASS a silent engine rests, keeps its clocks and wakes for a note, not under a live EXT input\n";
         silentProcessing(); std::cout<<"PASS silent processing keeps keys, pedal, EGs and the ring carrier warm\n";
