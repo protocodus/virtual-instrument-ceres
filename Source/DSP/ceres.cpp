@@ -1493,7 +1493,7 @@ double loadedPresetPin(double ideal,double load,double loadReturn) {
     const double rl=presetLoad*load/(presetLoad+load);
     const double vl=loadReturn*presetLoad/(presetLoad+load);
     if (ideal<=0) return vl;
-    const double rs=ideal>=presetSupply ? 0.0 : presetLoad*(presetSupply/ideal-1);
+    const double rs=presetLoad*(presetSupply/ideal-1);
     const double share=rl/(rs+rl);
     // (pin - vl)/share + Vt*ln((pin - vl)/(rl*Is)) = S - vl;
     // solve via y + ln(y) = v with y = (pin - vl)/(share*Vt).
@@ -1521,6 +1521,7 @@ double tabletCutoffSeriesResistance(double cutoffHz,double load,bool hp,double h
 struct CutoffBus {
     double rest=0, rl=0, rLoop=0, gain=0;
     double v0=0, liftScale=0, lastLift=0, shift=0;
+    double lastV=0, lastW=0;
     protocodus::dsp::math::WrightOmegaCache omegaCache{};
     bool conducting=false;
     void configure(double cutoffHz, double node, double seriesResistance=0) {
@@ -1537,20 +1538,50 @@ struct CutoffBus {
         const double yRest=rLoop*(restCurrent+presetDiodeIs)/presetDiodeVt;
         v0=conducting ? yRest+protocodus::dsp::math::Log(yRest) : 0;
         liftScale=(rl*gain)/presetDiodeVt;
-        // A new rest: reset the Wright-omega tail cache and clear cached lift.
+        // A new rest: reset the Wright-omega tail cache, warm-start state, and cached lift.
         reset();
     }
-    void reset() { lastLift=shift=0; omegaCache.Reset(); }
+    void reset() { lastLift=shift=0; lastV=lastW=0; omegaCache.Reset(); }
     // Bus volts above the unlifted row, from the boards' summed lifts: solves
-    // I + J*rl/rLoop = (S - Vd(I))/rLoop in closed form via WrightOmegaFast
-    // with y = rLoop*(I + Is)/Vt, using omegaCache on the slowly varying tails.
+    // I + J*rl/rLoop = (S - Vd(I))/rLoop via warm-started 1-2 step Halley
+    // refinement on w + ln(w) = v when w is near the previous sample (verified
+    // to < 1e-13 residual), falling back to WrightOmegaFast on cold start,
+    // large jumps, tail regimes, or non-convergence.
     double update(double lift) {
         const double j=gain*lift;
         if (!conducting) return shift=j*rl;
         if (lift==0) { lastLift=0; return shift=0; }
         if (lift==lastLift) return shift;
         const double v=v0-liftScale*lift;
-        const double w=protocodus::dsp::math::WrightOmegaFast(v,omegaCache);
+        double w=0.0;
+        bool solved=false;
+        if (v>-16.0 && v<180.0 && lastW>0.0 && protocodus::dsp::math::Abs(v-lastV)<2.0) {
+            double candidate=lastW;
+            double r=lastV-v;
+            for (int iter=0; iter<2; ++iter) {
+                const double wp1=candidate+1.0;
+                const double denom=wp1*wp1+0.5*r;
+                if (denom<=0.0) break;
+                const double next=candidate-(candidate*wp1*r)/denom;
+                if (!(next>0.0)) break;
+                candidate=next;
+                r=candidate+protocodus::dsp::math::Log(candidate)-v;
+                const double tol=(iter==0) ? 1.0e-15*(1.0+candidate) : 1.0e-13;
+                if (protocodus::dsp::math::Abs(r)<tol) {
+                    w=candidate;
+                    solved=true;
+                    break;
+                }
+            }
+        }
+        if (!solved) w=protocodus::dsp::math::WrightOmegaFast(v,omegaCache);
+        if (w>0.0 && protocodus::dsp::math::IsFinite(w)) {
+            lastV=v;
+            lastW=w;
+        } else {
+            lastV=0.0;
+            lastW=0.0;
+        }
         const double current=(presetDiodeVt/rLoop)*w-presetDiodeIs;
         lastLift=lift;
         return shift=(current+j)*rl-rest;
