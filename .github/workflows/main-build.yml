@@ -36,9 +36,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Ninja
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build
+        run: ./scripts/apt-install.sh ninja-build
 
       - name: Build the renderer and run the audio tier
         run: |
@@ -144,8 +142,7 @@ jobs:
 
       - name: Install JUCE Linux dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          ./scripts/apt-install.sh \
             ninja-build pkg-config \
             libasound2-dev \
             libfreetype-dev libfontconfig1-dev \
@@ -229,8 +226,7 @@ jobs:
 
       - name: Build the libFuzzer target
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build
+          ./scripts/apt-install.sh ninja-build
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DCERES_BUILD_PLUGIN=OFF -DCERES_BUILD_TOOLS=OFF -DCERES_BUILD_FUZZER=ON \
@@ -280,8 +276,7 @@ jobs:
 
       - name: Install JUCE Linux dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          ./scripts/apt-install.sh \
             ninja-build pkg-config \
             libasound2-dev \
             libfreetype-dev libfontconfig1-dev \
