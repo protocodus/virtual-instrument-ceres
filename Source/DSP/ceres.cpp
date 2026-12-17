@@ -69,6 +69,10 @@ constexpr double pi = protocodus::dsp::math::kPi;
 // TanhEstrin and paired Newton iteration.
 #define CERES_FILTER_LANES 1
 #endif
+// NaN-safe floor-preferring clamp matching prior std::max(lo, std::min(x, hi)).
+CERES_ALWAYS_INLINE double clampLo(double x, double lo, double hi) noexcept {
+    return x == x ? protocodus::dsp::math::Clamp(x, lo, hi) : lo;
+}
 constexpr double filterCapacitance = 1.5e-9, filterFeedResistance = 4.7e6;
 constexpr double filterFrequencyFloor = 1/(2*pi*filterCapacitance*filterFeedResistance);
 // Cutoff lever law: the printed IG00156 law fc=125*Kv*2^Vfc (guide printed
@@ -311,7 +315,7 @@ double ringWetBufferGain() {
 // The patch specifies TOTAL integrator Hz at middle C. Only variable gm
 // responds to exponential control; the parallel 4.7Mohm path stays fixed.
 CERES_ALWAYS_INLINE double modulatedFilterFrequency(double referenceHz, double factor) {
-    return filterFrequencyFloor + Max(0.0,referenceHz-filterFrequencyFloor)*factor;
+    return filterFrequencyFloor + Max(referenceHz-filterFrequencyFloor,0.0)*factor;
 }
 // One board's static cutoff for the patch's: its offset trim matched it to
 // the other boards at alignedGm Hz of gm, and its Vfc sensitivity, scale
@@ -875,7 +879,7 @@ constexpr double outputRailHigh=(15-outputHaSupplyCurrent*220-outputSwingMargin)
 constexpr double outputRailLow=-(15-outputHaSupplyCurrent*390-outputSwingMargin)
     *outputLoadedShare*outputReferenceRms/outputReferenceVolts;
 double outputPreamp(double volts,double volume) {
-    return Clamp(volts*outputPreampGain*volume,outputRailLow,outputRailHigh);
+    return clampLo(volts*outputPreampGain*volume,outputRailLow,outputRailHigh);
 }
 
 inline bool stringsEqual(const char* a, const char* b) noexcept {
@@ -1102,7 +1106,7 @@ constexpr double externalCouplingTauOpen=10e-6*100e3;
 CERES_ALWAYS_INLINE double externalPreampStep(double y,double target,double alpha,double step) {
     const double delta=(target-y)*alpha;
     y+=Abs(delta)<=step ? delta : (delta>0 ? step : -step);
-    return Clamp(y,-externalPreampRail,externalPreampRail);
+    return clampLo(y,-externalPreampRail,externalPreampRail);
 }
 
 // Gaussian noise draws use ProtocodusDSP::math::GaussianOf(word) (1 word/draw).
@@ -1153,7 +1157,7 @@ struct Oscillator {
         // one period at least two samples, step <= 1/2. Every pitch below
         // the oscillator's own Nyquist plays at its pitch (owner's choice by
         // ear, 2026-12-10, Docs/decisions.md).
-        const double step = Clamp(frequency / fs, 1e-8, .5);
+        const double step = clampLo(frequency / fs, 1e-8, .5);
         // Charge balance (guide printed p.28): C2*Vpp=(Iref-I)*tau=I*t, so
         // f=I/(Iref*tau) and the one-shot fills r=f*tau of every period at
         // every pitch, exactly, until I reaches Iref (r=1, f=1/tau=16.7kHz),
@@ -1168,7 +1172,7 @@ struct Oscillator {
         // gives 261.6Hz. So Iref*tau=1/(1046.4Hz/V*20k), i.e. the shipped
         // 59.73us at the guide's nominal 800uA; only Iref's own tolerance
         // (unpublished) moves r.
-        const double recharge = Clamp(frequency * resetSeconds, 1e-7, .9);
+        const double recharge = clampLo(frequency * resetSeconds, 1e-7, .9);
         const bool phaseEdge = phase < step || phase > 1-step;
         double resetPhase = 0;
         bool resetEdge = false;
@@ -1210,7 +1214,7 @@ struct Oscillator {
         // step instead. The falling edge is therefore at max(d,r).
         double square = 0;
         if (pulseEnabled) {
-            const double duty = Clamp(pulseWidth, .01, .99);
+            const double duty = clampLo(pulseWidth, .01, .99);
             const double fall = Max(duty, recharge);
             square = phase < fall ? 1 : -1;
             const double fallPhase = wrapUnit(phase-fall);
@@ -2095,7 +2099,7 @@ struct Synth::Impl {
     CERES_ALWAYS_INLINE double advanceExternal() {
         externalPreamp=externalPreampStep(externalPreamp,patch.extLevel*externalNow,
             externalPreampAlpha,externalPreampSlewStep);
-        return Clamp(externalCoupling.process(externalPreamp,
+        return clampLo(externalCoupling.process(externalPreamp,
             patch.lfoWaveform==5 ? externalSelectedCoefficients : externalOpenCoefficients),
             -externalBufferRail,externalBufferRail);
     }
@@ -2125,8 +2129,8 @@ struct Synth::Impl {
     // Each board's VCA-EG times, peak and floor (see BoardTolerance; the
     // shared values when the envelope tolerance is off).
     CERES_ALWAYS_INLINE double advanceAmpEnvelope(Voice& v) {
-        return Max(0.0,v.amp.Advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
-            v.board.ampCoefficients));
+        return Max(v.amp.Advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
+            v.board.ampCoefficients),0.0);
     }
     // One internal sample with the audio path paused (processSilently(), and
     // at rest): everything a later note reads advances exactly as in
@@ -2147,12 +2151,12 @@ struct Synth::Impl {
             : subWaveform(lfoPhase,patch.lfoRate*dt,patch.lfoWaveform,lastSubNoise);
         lastSub=lfo;
         advanceQAnchors();
-        effectiveHpResonance=Clamp(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
-        effectiveLpResonance=Clamp(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveHpResonance=clampLo(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveLpResonance=clampLo(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
         const double levelControl=patch.ampLevel
             +tremoloScale*leverFraction(patch.tremolo,tremoloLeverRatio)*lfo;
         vcaControl+=(levelControl-vcaControl)*vcaControlCoefficient;
-        commonVcaGain=Max(0.0,levelControl);
+        commonVcaGain=Max(levelControl,0.0);
         lfoPhase = wrapUnit(lfoPhase + patch.lfoRate*dt);
         pwmPhase = wrapUnit(pwmPhase + patch.pwmRate*dt);
         const double touchFilterDepth = patch.pressureFilter+lfo*patch.pressureWah;
@@ -2223,8 +2227,8 @@ struct Synth::Impl {
                 const std::uint64_t word=step ? limiterRandom.Next() : random.Next();
                 limiterInput=limiterPole*limiterInput+limiterInnovation*GaussianOf(word);
                 const double pickup=pickupCoupling.process(limiterInput,pickupCoefficients);
-                limiterOutput=pickup<0 ? Max(-1.0,limiterOutput-limiterStep)
-                    : Min(1.0,limiterOutput+limiterStep);
+                limiterOutput=pickup<0 ? Max(limiterOutput-limiterStep,-1.0)
+                    : Min(limiterOutput+limiterStep,1.0);
                 limiterSum+=limiterOutput;
             }
             noise=limiterSum/limiterSteps;
@@ -2243,8 +2247,8 @@ struct Synth::Impl {
         // Printed endpoints Vq0:Q5,Vq10:Q.5, Vq being the pin current times
         // 110k+Rin. deltaVq moves Vq itself; OtaSvf applies the exponential
         // law to the sum.
-        effectiveHpResonance=Clamp(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
-        effectiveLpResonance=Clamp(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveHpResonance=clampLo(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveLpResonance=clampLo(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
         // All boards see the same smoothed Q buses. Keep the original
         // exponential and multiplication order, evaluated once per bus.
         hpFilterNetwork.SetResonance(effectiveHpResonance);
@@ -2258,7 +2262,7 @@ struct Synth::Impl {
         const double levelControl=patch.ampLevel
             +tremoloScale*leverFraction(patch.tremolo,tremoloLeverRatio)*lfo;
         vcaControl+=(levelControl-vcaControl)*vcaControlCoefficient;
-        commonVcaGain=Max(0.0,levelControl);
+        commonVcaGain=Max(levelControl,0.0);
         // The PWM sine reaches only the pulse's comparator level: with the
         // pulse muted or no PWM depth (pulseWidth+0, clamped in process())
         // it is not evaluated. Its phase runs on regardless.
@@ -2469,7 +2473,7 @@ struct Synth::Impl {
             if (ampEnvelope > 0.0) {
                 const double velocityGain = 1-patch.velocitySensitivity*(1-v.velocityValue);
                 const double touchLevel=patch.pressureVolume*expression*touchLevelScale;
-                mixed += beforeVca * ampEnvelope * board.ampEnvelopeGain * velocityGain * Max(0.0,vcaControl+touchLevel);
+                mixed += beforeVca * ampEnvelope * board.ampEnvelopeGain * velocityGain * Max(vcaControl+touchLevel,0.0);
             }
         }
         // The PRA output preamp (outputPreamp) is linear up to its derived
