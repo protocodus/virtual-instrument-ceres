@@ -227,7 +227,7 @@ Reuse the previous sample's exact final `tanh` value at the next filter solve. C
 ## Downloads
 
 <!-- build-download-begin -->
-**[Download main build 129](https://github.com/protocodus/virtual-instrument-ceres/actions/runs/49813780140/artifacts/17024036138)**, built from [`ef1ab9face17`](https://github.com/protocodus/virtual-instrument-ceres/commit/ef1ab9face173aa706b18db5d95116c365ec8ccf). It holds the macOS, Windows and Linux packages, `SHA256SUMS` and `BUILD.txt`.
+**[Download main build 130](https://github.com/protocodus/virtual-instrument-ceres/actions/runs/49980105558/artifacts/17084055710)**, built from [`02070362a868`](https://github.com/protocodus/virtual-instrument-ceres/commit/02070362a868bc9b7335bd70928aca7f028a8b8a). It holds the macOS, Windows and Linux packages, `SHA256SUMS` and `BUILD.txt`.
 <!-- build-download-end -->
 
 ---
