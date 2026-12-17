@@ -107,8 +107,12 @@ def main():
     for name, rack in roots.items():
         instrument = (getattr(args, name + '_instrument') or rack / 'Instrument').resolve()
         source = instrument / 'Source'
+        mock_dir = rack.parent / 'Common/HostMock'
+        if not (mock_dir / 'Jukebox.h').is_file():
+            mock_dir = roots['baseline'] / 'Tests/Mock'
+        common_dir = rack.parent / 'Common'
         source_files = [DRIVER, roots['baseline'] / 'Tests/test_wrapper.cpp',
-                        roots['baseline'] / 'Tests/Mock/Jukebox.h', rack / 'CeresRack.cpp',
+                        mock_dir / 'Jukebox.h', rack / 'CeresRack.cpp',
                         rack / 'Ceres.h', rack / 'Parameters.h', rack / 'OutputProtection.h',
                         rack / 'FactoryMemories.h', rack / 'JukeboxExports.cpp',
                         rack / 'Tools/parameters.json', rack / 'Tools/preset_library.json']
@@ -118,10 +122,11 @@ def main():
         binary = output / (name + '-rack-parity')
         # The baseline test harness is intentionally shared. Include resolution
         # selects each variant's Ceres.h and core from the following directories.
+        extra_includes = ['-I' + str(common_dir)] if common_dir.is_dir() else []
         command = [os.environ.get('CXX', 'clang++'), '-std=c++17', '-O2', '-DNDEBUG',
                    '-Wall', '-Wextra', '-Werror', '-DCERES_EMBEDDED_TARGET=1',
                    '-fno-exceptions', '-fno-rtti',
-                   '-I' + str(roots['baseline'] / 'Tests/Mock'), '-I' + str(rack),
+                   '-I' + str(mock_dir), '-I' + str(rack), *extra_includes,
                    '-I' + str(source), '-I' + str(roots['baseline'] / 'Tests'),
                    str(DRIVER), str(rack / 'CeresRack.cpp'), str(rack / 'JukeboxExports.cpp'),
                    str(source / 'DSP/ceres.cpp'), '-o', str(binary)]
