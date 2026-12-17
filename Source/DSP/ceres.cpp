@@ -13,7 +13,6 @@
 #include "ProtocodusDSP/Oscillators/Blep.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 
-#include <algorithm>
 #include <array>
 #include <limits>
 #if !defined(CERES_EMBEDDED_TARGET)
@@ -22,6 +21,16 @@
 #include <utility>
 
 namespace ceres {
+using protocodus::dsp::math::Abs;
+using protocodus::dsp::math::Clamp;
+using protocodus::dsp::math::Copysign;
+using protocodus::dsp::math::Exp2;
+using protocodus::dsp::math::IsFinite;
+using protocodus::dsp::math::Max;
+using protocodus::dsp::math::Min;
+using protocodus::dsp::math::SinTurns;
+using protocodus::dsp::math::Sqrt;
+
 namespace {
 using protocodus::dsp::control::LinearRamp;
 using protocodus::dsp::envelopes::AnalogAdsr;
@@ -30,8 +39,6 @@ using protocodus::dsp::filters::OtaSvf;
 using OtaNetwork = protocodus::dsp::filters::OtaSvfNetwork;
 using protocodus::dsp::math::Double2;
 using protocodus::dsp::math::GaussianOf;
-using protocodus::dsp::math::MulAdd;
-using protocodus::dsp::math::MulSub;
 using protocodus::dsp::math::Random;
 using protocodus::dsp::math::TanhEstrin;
 using protocodus::dsp::oscillators::EdgeLevel;
@@ -39,17 +46,6 @@ using protocodus::dsp::oscillators::PolyBlamp;
 using protocodus::dsp::oscillators::PolyBlep;
 using protocodus::dsp::oversampling::Kaiser31;
 constexpr double pi = protocodus::dsp::math::kPi;
-// The Rack's toolchain compiles this file with -fno-builtin against the
-// SDK's own libc++, where std::abs, std::isfinite, std::copysign and
-// std::sqrt become out-of-line library calls (and sqrt a bit-serial
-// software one); Acustra measured about a fifth of its batch in them. The
-// __builtin_ forms are the same IEEE operations, inlined whatever the
-// flags, so the results are bit for bit the same. MSVC has no builtins of
-// these names and inlines the std:: forms itself.
-inline double inlineAbs(double x) { return protocodus::dsp::math::Abs(x); }
-inline double inlineCopysign(double x, double sign) { return protocodus::dsp::math::Copysign(x, sign); }
-inline double inlineSqrt(double x) { return protocodus::dsp::math::Sqrt(x); }
-inline bool inlineFinite(double x) { return protocodus::dsp::math::IsFinite(x); }
 #if defined(__GNUC__) || defined(__clang__)
 #define CERES_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define CERES_NOINLINE __attribute__((noinline))
@@ -73,9 +69,6 @@ inline bool inlineFinite(double x) { return protocodus::dsp::math::IsFinite(x); 
 // TanhEstrin and paired Newton iteration.
 #define CERES_FILTER_LANES 1
 #endif
-CERES_ALWAYS_INLINE double fastExp2(double x) {
-    return protocodus::dsp::math::Exp2(x);
-}
 constexpr double filterCapacitance = 1.5e-9, filterFeedResistance = 4.7e6;
 constexpr double filterFrequencyFloor = 1/(2*pi*filterCapacitance*filterFeedResistance);
 // Cutoff lever law: the printed IG00156 law fc=125*Kv*2^Vfc (guide printed
@@ -264,33 +257,33 @@ inline double ringSignalPair(double signal) {
     constexpr double k3=b/(3*c), k5=b*(3*b-2*a)/(15*c*c);
     const double volts=ringPinOneVolts*signal, w=volts/c, w2=w*w;
     double u=w*(1+w2*(k3+w2*k5));
-    const double limiting=(inlineAbs(volts)-b)/a;
-    if (limiting>inlineAbs(u) || !inlineFinite(u)) u=inlineCopysign(limiting,volts);
+    const double limiting=(Abs(volts)-b)/a;
+    if (limiting>Abs(u) || !IsFinite(u)) u=Copysign(limiting,volts);
     double split=0;
     for (int i=0;i<8;++i) {
         // tanh(u) = -m/(2+m) and 1-tanh(u)^2 = 4(1+m)/(2+m)^2 from one
         // m = expm1(-2|u|), exact down to the smallest signals.
-        const double au=inlineAbs(u);
+        const double au=Abs(u);
         double t, d;
         if (au<.625) {
             t=TanhEstrin(u);
             d=1-t*t;
         } else {
             const double m=protocodus::dsp::math::Expm1(-2*au);
-            t=inlineCopysign(-m/(2+m),u);
+            t=Copysign(-m/(2+m),u);
             d=4*(1+m)/((2+m)*(2+m));
         }
         const double f=a*u+b*t-volts, slope=a+b*d;
         const double step=f/(slope+f*b*t*d/slope);   // f'' = -2b*t*d
         split=t-d*step*(1+t*step);                   // tanh(u-step), 2nd order
-        if (inlineAbs(step)<=1e-5*au) break;
+        if (Abs(step)<=1e-5*au) break;
         u-=step;
     }
     return split*c/ringPinOneVolts;
 }
 } // namespace
 double ringSpeedHz(double vc1Volts) {
-    return ringSpeedReferenceHz*protocodus::dsp::math::Exp2(ringSpeedOctavesPerVolt*(vc1Volts-5));
+    return ringSpeedReferenceHz*Exp2(ringSpeedOctavesPerVolt*(vc1Volts-5));
 }
 // PRA envelope lever laws: the IG00159 pin-sheet times scaled by the PRA's
 // 31ms alignment at AT=5V (sources and the slope assumption are beside the
@@ -318,7 +311,7 @@ double ringWetBufferGain() {
 // The patch specifies TOTAL integrator Hz at middle C. Only variable gm
 // responds to exponential control; the parallel 4.7Mohm path stays fixed.
 CERES_ALWAYS_INLINE double modulatedFilterFrequency(double referenceHz, double factor) {
-    return filterFrequencyFloor + std::max(0.0,referenceHz-filterFrequencyFloor)*factor;
+    return filterFrequencyFloor + Max(0.0,referenceHz-filterFrequencyFloor)*factor;
 }
 // One board's static cutoff for the patch's: its offset trim matched it to
 // the other boards at alignedGm Hz of gm, and its Vfc sensitivity, scale
@@ -329,12 +322,6 @@ double boardCutoff(double referenceHz, double alignedGm, double scale) {
     const double gm=referenceHz-filterFrequencyFloor;
     if (scale==1 || gm<=0) return referenceHz;
     return filterFrequencyFloor+alignedGm*protocodus::dsp::math::Pow(gm/alignedGm,scale);
-}
-CERES_ALWAYS_INLINE double clamp(double x, double lo, double hi) { return std::max(lo, std::min(x, hi)); }
-// sin(2 pi p) for a phase p in [0,1): the PWM clock, the SUB sine and the
-// ring carrier use ProtocodusDSP::math::SinTurns / Sin.
-CERES_ALWAYS_INLINE double sinTurn(double p) {
-    return protocodus::dsp::math::SinTurns(p);
 }
 #if !defined(CERES_EMBEDDED_TARGET)
 double wrap(double x) { return x - protocodus::dsp::math::Floor(x); }
@@ -407,10 +394,10 @@ const Parameter parameters[] = {
 };
 
 double parameterValue(const Parameter& parameter, double value) {
-    value=clamp(value,parameter.low,parameter.high);
+    value=Clamp(value,parameter.low,parameter.high);
     if (value>0 && (parameter.member==&Patch::ampAttackSaturation ||
                    parameter.member==&Patch::filterAttackSaturation))
-        value=std::max(.001,value);
+        value=Max(.001,value);
     if (parameter.member==&Patch::lfoWaveform || parameter.member==&Patch::sustainMode ||
         parameter.member==&Patch::expressionSource || parameter.member==&Patch::glideMode)
         value=protocodus::dsp::math::Round(value);
@@ -422,7 +409,7 @@ Patch validatePatch(const Patch& patch) {
     const Patch defaults;
     for (const auto& parameter : parameters) {
         const double value = patch.*(parameter.member);
-        validated.*(parameter.member) = inlineFinite(value)
+        validated.*(parameter.member) = IsFinite(value)
             ? parameterValue(parameter,value) : defaults.*(parameter.member);
     }
     return validated;
@@ -443,7 +430,7 @@ double effectiveRelease(double selected, double global) {
     // diode's soft knee near the crossover is not modelled. SVR5, the
     // SUSTAIN lever, is a C-10K taper (SM2 p.27) whose curve is unpublished.
     // A zero engineering time is a bypass, not literal electrical SUS=10V.
-    return std::max(selected,global);
+    return Max(selected,global);
 }
 
 // Saved sessions supply the raw SplitMix64 counter, with zero mapped
@@ -623,7 +610,7 @@ struct BoardTolerance {
     void draw(LegacyRandom& trims, LegacyRandom& more) {
         const double low=boardTrimCents*trims.Bipolar();
         for (auto& cents : transposeCents) cents=boardTrimCents*trims.Bipolar();
-        const double r=fastExp2((low-transposeCents[3])/1200);
+        const double r=Exp2((low-transposeCents[3])/1200);
         offsetRatio=(r-1)/(boardScaleKeyRatio-r);
         hpOctaves=boardFilterRankOctaves*trims.Bipolar();
         lpOctaves=boardFilterRankOctaves*trims.Bipolar();
@@ -631,7 +618,7 @@ struct BoardTolerance {
         ampPeakError=boardAmpPeakBand*trims.Bipolar();
         const double thermalLow=boardThermalLowCents*more.Bipolar();
         thermalHighCents=boardThermalHighCents*more.Bipolar();
-        const double q=fastExp2((thermalLow-thermalHighCents)/1200);
+        const double q=Exp2((thermalLow-thermalHighCents)/1200);
         thermalOffsetRatio=(q-1)/(boardThermalKeyRatio-q);
         for (auto& error : filterTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.Bipolar());
         for (auto& error : ampTimeLog) error=protocodus::dsp::math::Log1p(boardEnvelopeTimeBand*more.Bipolar());
@@ -642,18 +629,18 @@ struct BoardTolerance {
     // octave: TRANSPOSE (-2..1); normalHz: the board's ideal NORMAL-position
     // frequency for its key voltage (key, PITCH and bend; not vibrato).
     double trimCents(double octave, double normalHz) const {
-        const double position=std::max(0.0,std::min(octave+2,3.0));
+        const double position=Clamp(octave+2,0.0,3.0);
         const auto index=static_cast<std::size_t>(position<3 ? position : 2);
         const double gain=transposeCents[index]
             +(transposeCents[index+1]-transposeCents[index])*(position-index);
         const double x=normalHz/boardTrimKeyNormalHz;
-        return gain+1200*protocodus::dsp::math::Log2(std::max(1e-9,1+offsetRatio/x)/(1+offsetRatio));
+        return gain+1200*protocodus::dsp::math::Log2(Max(1e-9,1+offsetRatio/x)/(1+offsetRatio));
     }
     // Drift over the 25K step, the same at every transposition.
     double thermalCents(double normalHz) const {
         const double x=normalHz/boardTrimKeyNormalHz;
         return thermalHighCents
-            +1200*protocodus::dsp::math::Log2(std::max(1e-9,1+thermalOffsetRatio/x)/(1+thermalOffsetRatio));
+            +1200*protocodus::dsp::math::Log2(Max(1e-9,1+thermalOffsetRatio/x)/(1+thermalOffsetRatio));
     }
     double pitchCents(const Patch& patch, double normalHz) const {
         double cents=0;
@@ -888,7 +875,7 @@ constexpr double outputRailHigh=(15-outputHaSupplyCurrent*220-outputSwingMargin)
 constexpr double outputRailLow=-(15-outputHaSupplyCurrent*390-outputSwingMargin)
     *outputLoadedShare*outputReferenceRms/outputReferenceVolts;
 double outputPreamp(double volts,double volume) {
-    return clamp(volts*outputPreampGain*volume,outputRailLow,outputRailHigh);
+    return Clamp(volts*outputPreampGain*volume,outputRailLow,outputRailHigh);
 }
 
 inline bool stringsEqual(const char* a, const char* b) noexcept {
@@ -951,7 +938,7 @@ constexpr double expressionCurve[]={0,-1.4,-3.8,-7.2,-11.5,-16.5,-22,-27.3,-32.4
 // ring-depth ramp is 20 ms (>= 160 samples).
 inline void retargetRamp(LinearRamp& ramp, double to, unsigned samples) {
     if (to == ramp.target) return;
-    ramp.Aim(to, static_cast<int>(std::max(1u, samples)));
+    ramp.Aim(to, static_cast<int>(Max(1u, samples)));
 }
 
 // H(s) = (n0+n1.s)/(d0+d1.s+d2.s^2) for the two-node network above, bilinear.
@@ -961,7 +948,7 @@ struct ExpressionNetwork {
     double load=ringMixLoad;
     void clear() { filter.Reset(); }
     void configure(double expression,double fs) {
-        const double travel=clamp(1-expression,0.0,1.0)*10;
+        const double travel=Clamp(1-expression,0.0,1.0)*10;
         const auto index=static_cast<std::size_t>(travel<10 ? travel : 9);
         const double decibels=expressionCurve[index]
             +(expressionCurve[index+1]-expressionCurve[index])*(travel-index);
@@ -1114,8 +1101,8 @@ constexpr double externalCouplingTauOpen=10e-6*100e3;
 // the 1 V/us step, then limit at the +/-14 V output rails.
 CERES_ALWAYS_INLINE double externalPreampStep(double y,double target,double alpha,double step) {
     const double delta=(target-y)*alpha;
-    y+=inlineAbs(delta)<=step ? delta : (delta>0 ? step : -step);
-    return clamp(y,-externalPreampRail,externalPreampRail);
+    y+=Abs(delta)<=step ? delta : (delta>0 ? step : -step);
+    return Clamp(y,-externalPreampRail,externalPreampRail);
 }
 
 // Gaussian noise draws use ProtocodusDSP::math::GaussianOf(word) (1 word/draw).
@@ -1128,7 +1115,7 @@ double subWaveform(double phase,double step,double waveform,double noise) {
     if (waveform==2) return -(1-2*phase+PolyBlep(phase,step));
     if (waveform==3) return (phase<.5 ? 1.:-1.)+PolyBlep(phase,step)-PolyBlep(wrapUnit(phase-.5),step);
     if (waveform==4) return noise;
-    return sinTurn(phase);
+    return SinTurns(phase);
 }
 
 struct Oscillator {
@@ -1166,7 +1153,7 @@ struct Oscillator {
         // one period at least two samples, step <= 1/2. Every pitch below
         // the oscillator's own Nyquist plays at its pitch (owner's choice by
         // ear, 2026-12-10, Docs/decisions.md).
-        const double step = clamp(frequency / fs, 1e-8, .5);
+        const double step = Clamp(frequency / fs, 1e-8, .5);
         // Charge balance (guide printed p.28): C2*Vpp=(Iref-I)*tau=I*t, so
         // f=I/(Iref*tau) and the one-shot fills r=f*tau of every period at
         // every pitch, exactly, until I reaches Iref (r=1, f=1/tau=16.7kHz),
@@ -1181,7 +1168,7 @@ struct Oscillator {
         // gives 261.6Hz. So Iref*tau=1/(1046.4Hz/V*20k), i.e. the shipped
         // 59.73us at the guide's nominal 800uA; only Iref's own tolerance
         // (unpublished) moves r.
-        const double recharge = clamp(frequency * resetSeconds, 1e-7, .9);
+        const double recharge = Clamp(frequency * resetSeconds, 1e-7, .9);
         const bool phaseEdge = phase < step || phase > 1-step;
         double resetPhase = 0;
         bool resetEdge = false;
@@ -1223,8 +1210,8 @@ struct Oscillator {
         // step instead. The falling edge is therefore at max(d,r).
         double square = 0;
         if (pulseEnabled) {
-            const double duty = clamp(pulseWidth, .01, .99);
-            const double fall = std::max(duty, recharge);
+            const double duty = Clamp(pulseWidth, .01, .99);
+            const double fall = Max(duty, recharge);
             square = phase < fall ? 1 : -1;
             const double fallPhase = wrapUnit(phase-fall);
             if (CERES_UNLIKELY(phaseEdge || fallPhase < step || fallPhase > 1-step))
@@ -1345,10 +1332,12 @@ struct OutputRate {
 // below, the law runs exponentially through the end points; it gives 6.325 Hz
 // at 5 V, 5.6% under the printed nominal and inside its tolerance.
 double subSpeedHz(double vc2Volts) {
-    return .8*protocodus::dsp::math::Pow(50/.8,clamp(vc2Volts,0.,10.)/10);
+    const double volts = IsFinite(vc2Volts) ? Clamp(vc2Volts,0.,10.) : 0.0;
+    return .8*protocodus::dsp::math::Pow(50/.8,volts/10);
 }
 double subSpeedLeverHz(double travel) {
-    return subSpeedHz(10*leverFraction(clamp(travel,0.,1.),10e3/180e3));
+    const double t = IsFinite(travel) ? Clamp(travel,0.,1.) : 0.0;
+    return subSpeedHz(10*leverFraction(t,10e3/180e3));
 }
 // VCO lever (PN3 SVR2, B-10k between SUO and ground) -> R7 V1 -> 100k into
 // each board's VB node, which also takes the touch vibrato V2 through 100k
@@ -1359,7 +1348,8 @@ double subSpeedLeverHz(double travel) {
 // outputs, 50k. Pin 15's input impedance is not published; any finite value
 // would lower the 25 cents.
 double subVibratoLeverCents(double travel) {
-    return 25*leverFraction(clamp(travel,0.,1.),10e3/50e3);
+    const double t = IsFinite(travel) ? Clamp(travel,0.,1.) : 0.0;
+    return 25*leverFraction(t,10e3/50e3);
 }
 // VCF lever (PN3 SVR3, B-10k between SUO and ground) -> R7 SUB -> 47k LP and
 // 150k HP on each of four boards (SM1 printed p.14): 8.95k load. LP octaves per
@@ -1370,11 +1360,12 @@ double subVibratoLeverCents(double travel) {
 // node is for tremolo; they would ease the sag by about 4%.
 double subFilterLeverOctaves(double travel) {
     constexpr double load=1/(4/47e3+4/150e3);
-    return leverOctavesPerVolt*39/47*1.5*leverFraction(clamp(travel,0.,1.),10e3/load);
+    const double t = IsFinite(travel) ? Clamp(travel,0.,1.) : 0.0;
+    return leverOctavesPerVolt*39/47*1.5*leverFraction(t,10e3/load);
 }
 
 bool setParameter(Patch& patch, const char* key, double value) {
-    if (!key || !inlineFinite(value)) return false;
+    if (!key || !IsFinite(value)) return false;
     for (const auto& parameter : parameters) {
         if (stringsEqual(key,parameter.key)) {
             patch.*(parameter.member) = parameterValue(parameter,value);
@@ -1408,18 +1399,18 @@ double loadedWiper(double ea,double eb,double a,double track,double load,double 
 } // namespace
 
 double brillianceLeverVolts(double travel) {
-    if (!inlineFinite(travel)) return std::numeric_limits<double>::quiet_NaN();
-    const double t=std::min(1.0,std::max(0.0,travel));
+    if (!IsFinite(travel)) return std::numeric_limits<double>::quiet_NaN();
+    const double t=Clamp(travel,0.0,1.0);
     // Each half of the centre-tapped B-10K is 5k between the tap and its rail.
     return t>=.5 ? loadedWiper(0,15,2*t-1,5e3,brillianceLeverLoad,0)
                  : loadedWiper(0,-15,1-2*t,5e3,brillianceLeverLoad,0);
 }
 
 double resonanceLeverVolts(double travel, double presetMeanVolts) {
-    if (!inlineFinite(travel) || !inlineFinite(presetMeanVolts))
+    if (!IsFinite(travel) || !IsFinite(presetMeanVolts))
         return std::numeric_limits<double>::quiet_NaN();
     // Fraction of the 10k track between the wiper and terminal 3 (ground, MAX).
-    const double a=1-std::min(1.0,std::max(0.0,travel));
+    const double a=1-Clamp(travel,0.0,1.0);
     return loadedWiper(0,10,a,10e3,resonanceLeverLoad,presetMeanVolts*qBranchReturn);
 }
 
@@ -1468,9 +1459,9 @@ double panelCutoffBus(double travel,double load) {
     return v<0.0 ? 0.0 : v;
 }
 double panelCutoffHz(double travel,double load) {
-    if (!inlineFinite(travel)) return std::numeric_limits<double>::quiet_NaN();
+    if (!IsFinite(travel)) return std::numeric_limits<double>::quiet_NaN();
     return filterFrequencyFloor+gmHzAtMiddleC*
-        fastExp2(leverOctavesPerVolt*panelCutoffBus(clamp(travel,0.,1.),load));
+        Exp2(leverOctavesPerVolt*panelCutoffBus(Clamp(travel,0.,1.),load));
 }
 
 // The shared cutoff buses: each lifts with its boards. A board's EG, SUB,
@@ -1503,8 +1494,8 @@ double loadedPresetPin(double ideal,double load,double loadReturn) {
     return vl+(u<0.0 ? 0.0 : u);
 }
 double tabletCutoffSeriesResistance(double cutoffHz,double load,bool hp,double hpEnvScale,double lpEnvScale) {
-    if (inlineAbs(hpEnvScale-leverOctavesPerVolt*39/220)>1e-5 ||
-        inlineAbs(lpEnvScale-leverOctavesPerVolt*39/47)>1e-5)
+    if (Abs(hpEnvScale-leverOctavesPerVolt*39/220)>1e-5 ||
+        Abs(lpEnvScale-leverOctavesPerVolt*39/47)>1e-5)
         return 0;
     static constexpr double hpIdeals[]={1.18,1.28,2.17,2.33,2.50,3.85,4.0,5.0,5.24,5.71,6.41};
     static constexpr double lpIdeals[]={1.52,2.70,3.85,4.76,5.24,5.71,5.95,7.35,7.87,8.70};
@@ -1512,8 +1503,8 @@ double tabletCutoffSeriesResistance(double cutoffHz,double load,bool hp,double h
     const double* const end=hp ? std::end(hpIdeals) : std::end(lpIdeals);
     for (const double* it=begin; it!=end; ++it) {
         const double bus=loadedPresetPin(*it,load,0);
-        const double tabletHz=filterFrequencyFloor+gmHzAtMiddleC*fastExp2(leverOctavesPerVolt*bus);
-        if (inlineAbs(cutoffHz-tabletHz)<=1e-6*tabletHz)
+        const double tabletHz=filterFrequencyFloor+gmHzAtMiddleC*Exp2(leverOctavesPerVolt*bus);
+        if (Abs(cutoffHz-tabletHz)<=1e-6*tabletHz)
             return presetLoad*(presetSupply/(*it)-1);
     }
     return 0;
@@ -1594,7 +1585,7 @@ double lpfLeverHz(double travel) { return panelCutoffHz(travel,flBusLoad); }
 
 #if !defined(CERES_EMBEDDED_TARGET)
 bool setParameter(Patch& patch, const std::string& key, double value) {
-    if (!inlineFinite(value)) return false;
+    if (!IsFinite(value)) return false;
     for (const auto& parameter : parameters) {
         if (key == parameter.key) {
             patch.*(parameter.member) = parameterValue(parameter,value);
@@ -1743,7 +1734,7 @@ struct Synth::Impl {
     std::size_t physicalKeyPresses = 0;
     explicit Impl(double sampleRate, std::uint64_t seedValue)
         : fs(sampleRate), internalFs(sampleRate*4), seed(seedValue), random(seedValue) {
-        if (!inlineFinite(fs) || fs < 8000 || fs > 384000) {
+        if (!IsFinite(fs) || fs < 8000 || fs > 384000) {
 #if defined(CERES_EMBEDDED_TARGET)
             // Hosts must provide a supported rate. Keep the target path free
             // of exceptions; malformed construction falls back to 48 kHz.
@@ -1761,7 +1752,7 @@ struct Synth::Impl {
         limiterSteps=static_cast<unsigned>(protocodus::dsp::math::Ceil(limiterSubstepRate/internalFs));
         limiterRate=internalFs*limiterSteps;
         limiterPole=protocodus::dsp::math::Exp(-1/(limiterRate*limiterTau));
-        limiterInnovation=inlineSqrt(1-limiterPole*limiterPole);
+        limiterInnovation=Sqrt(1-limiterPole*limiterPole);
         limiterStep=limiterSlew/limiterRate;
         // SM2 p.8 touch pre-amplifier: VR3's wiper reaches IC1-2 through
         // 100k with .1uF to the +15V rail, a 10ms RC. Velocity has no
@@ -1832,8 +1823,8 @@ struct Synth::Impl {
             voice.boardPitchReady=false;
             voice.expCacheReady=false;
             auto& board=voice.board;
-            board.hpScale=fastExp2(patch.boardFilterTolerance*board.hpOctaves);
-            board.lpScale=fastExp2(patch.boardFilterTolerance*board.lpOctaves);
+            board.hpScale=Exp2(patch.boardFilterTolerance*board.hpOctaves);
+            board.lpScale=Exp2(patch.boardFilterTolerance*board.lpOctaves);
             board.hpCutoff=boardCutoff(patch.hpCutoff,hpAligned,board.hpScale);
             board.lpCutoff=boardCutoff(patch.lpCutoff,lpAligned,board.lpScale);
             board.hpBrilliance=patch.brilliance*board.hpScale*hpBrillianceScale;
@@ -1871,7 +1862,7 @@ struct Synth::Impl {
         if (vca>0) {
             double power=0;
             for (unsigned i=0;i<Synth::voiceCount;++i) power+=voices[i].board.sineGain*voices[i].board.sineGain;
-            const double vr6=inlineSqrt(Synth::voiceCount/power);
+            const double vr6=Sqrt(Synth::voiceCount/power);
             for (auto& voice : voices) voice.board.ampEnvelopeGain*=vr6;
         }
     }
@@ -1923,21 +1914,21 @@ struct Synth::Impl {
     static constexpr float restLevel=0x1p-24f;
     bool canRest() const {
         if (physicalKeyPresses || ringEnvelope.stage!=AnalogAdsr::Stage::Idle || levelsMoving) return false;
-        if (externalTarget!=0 || externalPreamp!=0 || inlineAbs(externalCoupling.filter.s)>1e-9) return false;
-        for (unsigned i=0; i<std::max(voiceLimit,Synth::voiceCount); ++i) {
+        if (externalTarget!=0 || externalPreamp!=0 || Abs(externalCoupling.filter.s)>1e-9) return false;
+        for (unsigned i=0; i<Max(voiceLimit,Synth::voiceCount); ++i) {
             const auto& v=voices[i];
             if (v.held || v.pedalHeld || v.amp.stage!=AnalogAdsr::Stage::Idle || v.amp.voltage>0 ||
                 v.filter.stage!=AnalogAdsr::Stage::Idle) return false;
             // A released board's key CV keeps gliding toward the last key, and
             // its next note glides on from wherever it got to.
             if (patch.glideMode!=0 && v.glideReady && (v.glideCode!=lastAssignedKey ||
-                (glideAlpha!=1.0 && inlineAbs(v.glideVoltage-v.cachedGlideStepped)>1e-9*v.cachedGlideStepped)))
+                (glideAlpha!=1.0 && Abs(v.glideVoltage-v.cachedGlideStepped)>1e-9*v.cachedGlideStepped)))
                 return false;
         }
         return true;
     }
     void watchRest(float output) {
-        if (!(inlineAbs(output)<restLevel)) { quietSamples=0; return; }
+        if (!(Abs(output)<restLevel)) { quietSamples=0; return; }
         if (++quietSamples<fs) return;
         if (canRest()) resting=true;
         else quietSamples-=64; // look again 64 samples on
@@ -2030,9 +2021,9 @@ struct Synth::Impl {
         }
         if (!v.glideReady) {
             v.glideCode=static_cast<int>(protocodus::dsp::math::Lround(v.keyPitch));
-            v.glideVoltage=fastExp2((v.keyPitch-60)/12);
+            v.glideVoltage=Exp2((v.keyPitch-60)/12);
             v.cachedGlideCode=v.glideCode;
-            v.cachedGlideStepped=fastExp2((v.glideCode-60)/12.0);
+            v.cachedGlideStepped=Exp2((v.glideCode-60)/12.0);
             v.cachedGlideVoltage=v.glideVoltage;
             v.glideReady=true;
         }
@@ -2046,7 +2037,7 @@ struct Synth::Impl {
         }
         if (v.glideCode!=v.cachedGlideCode) {
             v.cachedGlideCode=v.glideCode;
-            v.cachedGlideStepped=fastExp2((v.glideCode-60)/12.0);
+            v.cachedGlideStepped=Exp2((v.glideCode-60)/12.0);
         }
         const double stepped=v.cachedGlideStepped;
         // Hz-linear key voltage: the integrator's RC glide is exponential in
@@ -2086,10 +2077,10 @@ struct Synth::Impl {
         const double ringExp = ringDepth.value * ringControl;
         if (ringExp != cachedRingExp) {
             cachedRingExp = ringExp;
-            cachedRingFactor = ringExp == 0.0 ? 1.0 : protocodus::dsp::math::Exp2(ringExp);
+            cachedRingFactor = ringExp == 0.0 ? 1.0 : Exp2(ringExp);
         }
-        ringFrequency=clamp(patch.ringRate*cachedRingFactor,.2,220);
-        ringCarrier=sinTurn(ringPhase);
+        ringFrequency=Clamp(patch.ringRate*cachedRingFactor,.2,220.0);
+        ringCarrier=SinTurns(ringPhase);
         ringPhase=wrapUnit(ringPhase+ringFrequency*dt);
         // Keep this free-running passive network connected even at mix0.
         ringCoupledCarrier=ringCarrierCoupling.process(ringCarrier);
@@ -2104,7 +2095,7 @@ struct Synth::Impl {
     CERES_ALWAYS_INLINE double advanceExternal() {
         externalPreamp=externalPreampStep(externalPreamp,patch.extLevel*externalNow,
             externalPreampAlpha,externalPreampSlewStep);
-        return clamp(externalCoupling.process(externalPreamp,
+        return Clamp(externalCoupling.process(externalPreamp,
             patch.lfoWaveform==5 ? externalSelectedCoefficients : externalOpenCoefficients),
             -externalBufferRail,externalBufferRail);
     }
@@ -2134,7 +2125,7 @@ struct Synth::Impl {
     // Each board's VCA-EG times, peak and floor (see BoardTolerance; the
     // shared values when the envelope tolerance is off).
     CERES_ALWAYS_INLINE double advanceAmpEnvelope(Voice& v) {
-        return std::max(0.0,v.amp.Advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
+        return Max(0.0,v.amp.Advance(v.board.ampFloor,v.board.ampPeak,v.board.ampSustained,
             v.board.ampCoefficients));
     }
     // One internal sample with the audio path paused (processSilently(), and
@@ -2156,12 +2147,12 @@ struct Synth::Impl {
             : subWaveform(lfoPhase,patch.lfoRate*dt,patch.lfoWaveform,lastSubNoise);
         lastSub=lfo;
         advanceQAnchors();
-        effectiveHpResonance=clamp(hpResonanceAnchor-qVoltageOffset*.1,0,1);
-        effectiveLpResonance=clamp(lpResonanceAnchor-qVoltageOffset*.1,0,1);
+        effectiveHpResonance=Clamp(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveLpResonance=Clamp(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
         const double levelControl=patch.ampLevel
             +tremoloScale*leverFraction(patch.tremolo,tremoloLeverRatio)*lfo;
         vcaControl+=(levelControl-vcaControl)*vcaControlCoefficient;
-        commonVcaGain=std::max(0.0,levelControl);
+        commonVcaGain=Max(0.0,levelControl);
         lfoPhase = wrapUnit(lfoPhase + patch.lfoRate*dt);
         pwmPhase = wrapUnit(pwmPhase + patch.pwmRate*dt);
         const double touchFilterDepth = patch.pressureFilter+lfo*patch.pressureWah;
@@ -2169,7 +2160,7 @@ struct Synth::Impl {
         const double hpBrillianceLift=patch.brilliance*hpBrillianceScale/leverOctavesPerVolt;
         const double lpBrillianceLift=patch.brilliance*lpBrillianceScale/leverOctavesPerVolt;
         double hpLift=0, lpLift=0;
-        for (unsigned i = 0; i < std::max(voiceLimit,Synth::voiceCount); ++i) {
+        for (unsigned i = 0; i < Max(voiceLimit,Synth::voiceCount); ++i) {
             auto& v = voices[i];
             advanceBoardControls(v);
             if (i<Synth::voiceCount) {
@@ -2232,8 +2223,8 @@ struct Synth::Impl {
                 const std::uint64_t word=step ? limiterRandom.Next() : random.Next();
                 limiterInput=limiterPole*limiterInput+limiterInnovation*GaussianOf(word);
                 const double pickup=pickupCoupling.process(limiterInput,pickupCoefficients);
-                limiterOutput=pickup<0 ? std::max(-1.0,limiterOutput-limiterStep)
-                    : std::min(1.0,limiterOutput+limiterStep);
+                limiterOutput=pickup<0 ? Max(-1.0,limiterOutput-limiterStep)
+                    : Min(1.0,limiterOutput+limiterStep);
                 limiterSum+=limiterOutput;
             }
             noise=limiterSum/limiterSteps;
@@ -2252,8 +2243,8 @@ struct Synth::Impl {
         // Printed endpoints Vq0:Q5,Vq10:Q.5, Vq being the pin current times
         // 110k+Rin. deltaVq moves Vq itself; OtaSvf applies the exponential
         // law to the sum.
-        effectiveHpResonance=clamp(hpResonanceAnchor-qVoltageOffset*.1,0,1);
-        effectiveLpResonance=clamp(lpResonanceAnchor-qVoltageOffset*.1,0,1);
+        effectiveHpResonance=Clamp(hpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
+        effectiveLpResonance=Clamp(lpResonanceAnchor-qVoltageOffset*.1,0.0,1.0);
         // All boards see the same smoothed Q buses. Keep the original
         // exponential and multiplication order, evaluated once per bus.
         hpFilterNetwork.SetResonance(effectiveHpResonance);
@@ -2267,14 +2258,14 @@ struct Synth::Impl {
         const double levelControl=patch.ampLevel
             +tremoloScale*leverFraction(patch.tremolo,tremoloLeverRatio)*lfo;
         vcaControl+=(levelControl-vcaControl)*vcaControlCoefficient;
-        commonVcaGain=std::max(0.0,levelControl);
+        commonVcaGain=Max(0.0,levelControl);
         // The PWM sine reaches only the pulse's comparator level: with the
         // pulse muted or no PWM depth (pulseWidth+0, clamped in process())
         // it is not evaluated. Its phase runs on regardless.
         const double sawGain=sawLevel.value, pulseGain=pulseLevel.value;
         const double sineGain=sineLevel.value, filteredGain=filterLevel.value;
         const bool pulseEnabled = pulseGain!=0;
-        const double pwm = pulseEnabled && patch.pwmDepth!=0 ? sinTurn(pwmPhase+patch.pwmPhase) : 0;
+        const double pwm = pulseEnabled && patch.pwmDepth!=0 ? SinTurns(pwmPhase+patch.pwmPhase) : 0;
         lfoPhase = wrapUnit(lfoPhase + patch.lfoRate*dt);
         pwmPhase = wrapUnit(pwmPhase + patch.pwmRate*dt);
         const double pulseWidthMod = patch.pulseWidth+pwm*patch.pwmDepth;
@@ -2296,7 +2287,7 @@ struct Synth::Impl {
         const double hpBrillianceLift=patch.brilliance*hpBrillianceScale/leverOctavesPerVolt;
         const double lpBrillianceLift=patch.brilliance*lpBrillianceScale/leverOctavesPerVolt;
         double hpLift=0, lpLift=0;
-        for (unsigned i = 0; i < std::max(voiceLimit,Synth::voiceCount); ++i) {
+        for (unsigned i = 0; i < Max(voiceLimit,Synth::voiceCount); ++i) {
             auto& v = voices[i];
             advanceBoardControls(v);
             if (i<Synth::voiceCount) {
@@ -2337,7 +2328,7 @@ struct Synth::Impl {
             if (checkBoardPitch) {
                 const double exponent=(key-69+bend+patch.tuneCents*.01)/12;
                 if (!v.boardPitchReady || exponent!=v.boardPitchExponent) {
-                    v.boardPitchCents=v.board.pitchCents(patch,440*fastExp2(exponent));
+                    v.boardPitchCents=v.board.pitchCents(patch,440*Exp2(exponent));
                     v.boardPitchExponent=exponent;
                     v.boardPitchReady=true;
                 }
@@ -2348,7 +2339,7 @@ struct Synth::Impl {
             if (v.expCacheReady && pitchExp == v.cachedPitchExp) {
                 frequency = v.cachedFrequency;
             } else {
-                frequency = 440 * fastExp2(pitchExp);
+                frequency = 440 * Exp2(pitchExp);
                 v.cachedPitchExp = pitchExp;
                 v.cachedFrequency = frequency;
             }
@@ -2393,7 +2384,7 @@ struct Synth::Impl {
                 if (v.expCacheReady && hpExp == v.cachedHpExp) {
                     hpFactor = v.cachedHpFactor;
                 } else {
-                    hpFactor = fastExp2(hpExp);
+                    hpFactor = Exp2(hpExp);
                     v.cachedHpExp = hpExp;
                     v.cachedHpFactor = hpFactor;
                 }
@@ -2417,7 +2408,7 @@ struct Synth::Impl {
                         v.cachedLpExp = lpExp;
                         v.cachedLpFactor = lpFactor;
                     } else {
-                        lpFactor = fastExp2(lpExp);
+                        lpFactor = Exp2(lpExp);
                         v.cachedLpExp = lpExp;
                         v.cachedLpFactor = lpFactor;
                     }
@@ -2478,7 +2469,7 @@ struct Synth::Impl {
             if (ampEnvelope > 0.0) {
                 const double velocityGain = 1-patch.velocitySensitivity*(1-v.velocityValue);
                 const double touchLevel=patch.pressureVolume*expression*touchLevelScale;
-                mixed += beforeVca * ampEnvelope * board.ampEnvelopeGain * velocityGain * std::max(0.0,vcaControl+touchLevel);
+                mixed += beforeVca * ampEnvelope * board.ampEnvelopeGain * velocityGain * Max(0.0,vcaControl+touchLevel);
             }
         }
         // The PRA output preamp (outputPreamp) is linear up to its derived
@@ -2551,7 +2542,7 @@ void Synth::setPatch(const Patch& patch) {
     } else impl_->retargetLevels();
 }
 void Synth::noteOn(int note, double velocity) {
-    if (note < 0 || note > 127 || !inlineFinite(velocity)) return;
+    if (note < 0 || note > 127 || !IsFinite(velocity)) return;
     if (velocity <= 0) { noteOff(note); return; }
     auto& state = *impl_;
     state.wake();
@@ -2603,7 +2594,7 @@ void Synth::noteOn(int note, double velocity) {
         : selected->amp.stage==AnalogAdsr::Stage::Idle || selected->amp.voltage<=0;
     selected->assignedAt=state.hostSamples+1; selected->assignedSilent=silent;
     selected->note = selected->keyNote = note;
-    selected->velocity = clamp(velocity,0,1);
+    selected->velocity = Clamp(velocity,0.0,1.0);
     if (silent) selected->velocityValue=selected->velocity;
     selected->pressTicket=ticket;
     selected->held = true; selected->pedalHeld = false;
@@ -2629,10 +2620,10 @@ void Synth::noteOff(int note) {
     }
 }
 void Synth::pressure(double value) {
-    if (inlineFinite(value)) impl_->pressureTarget = clamp(value,0,1);
+    if (IsFinite(value)) impl_->pressureTarget = Clamp(value,0.0,1.0);
 }
 void Synth::pitchBend(double semitones) {
-    if (inlineFinite(semitones)) impl_->bend = clamp(semitones,-48,48);
+    if (IsFinite(semitones)) impl_->bend = Clamp(semitones,-48.0,48.0);
 }
 void Synth::sustain(bool down) {
     impl_->pedal = down;
@@ -2683,14 +2674,16 @@ bool Synth::configure(unsigned voices,unsigned factor) noexcept {
 unsigned Synth::polyphony() const noexcept {return impl_->voiceLimit;}
 unsigned Synth::oversamplingFactor() const noexcept {return impl_->rateFactor;}
 std::size_t Synth::activeVoices() const {
-    return static_cast<std::size_t>(std::count_if(impl_->voices.begin(),impl_->voices.begin()+impl_->voiceLimit,
-        [](const auto& v) { return v.amp.stage != AnalogAdsr::Stage::Idle; }));
+    std::size_t count = 0;
+    for (unsigned i = 0; i < impl_->voiceLimit; ++i)
+        if (impl_->voices[i].amp.stage != AnalogAdsr::Stage::Idle) ++count;
+    return count;
 }
 double Synth::sampleRate() const { return impl_->fs; }
 void Synth::externalInput(double sample) noexcept {
     // Numerical guard only: 1e9 units overdrives the preamp at any LEVEL
     // above 1e-8, and keeps the interpolation below overflow.
-    impl_->externalTarget=inlineFinite(sample) ? clamp(sample,-1e9,1e9) : 0.;
+    impl_->externalTarget=IsFinite(sample) ? Clamp(sample,-1e9,1e9) : 0.;
     if (impl_->externalTarget!=0) impl_->wake();
 }
 void Synth::processSilently() noexcept {
@@ -2759,27 +2752,27 @@ std::vector<double> outputRateImpulse(unsigned factor,std::size_t hostFrames,uns
     return result;
 }
 std::vector<double> ringCarrierResponse(double fs,const std::vector<double>& input) {
-    if(!inlineFinite(fs)||fs<100||fs>1536000)
+    if(!IsFinite(fs)||fs<100||fs>1536000)
         throw std::invalid_argument("Invalid ring carrier probe sample rate");
     RingCarrierCoupling coupling;coupling.configure(fs);
     std::vector<double> result;result.reserve(input.size());
     for(double value:input) {
-        if(!inlineFinite(value))throw std::invalid_argument("Nonfinite ring carrier probe input");
+        if(!IsFinite(value))throw std::invalid_argument("Nonfinite ring carrier probe input");
         result.push_back(coupling.process(value));
     }
     return result;
 }
 double ringSwitchingResponse(double differentialVolts) {
-    if(!inlineFinite(differentialVolts))throw std::invalid_argument("Nonfinite carrier differential voltage");
+    if(!IsFinite(differentialVolts))throw std::invalid_argument("Nonfinite carrier differential voltage");
     return ringSteering(differentialVolts);
 }
 double outputPreampResponse(double volts,double volume) {
-    if(!inlineFinite(volts)||!inlineFinite(volume))throw std::invalid_argument("Nonfinite output preamp probe");
+    if(!IsFinite(volts)||!IsFinite(volume))throw std::invalid_argument("Nonfinite output preamp probe");
     return outputPreamp(volts,volume);
 }
 // Individual normalized section, using the same RC class/constants as voices.
 std::vector<double> outputCouplingImpulse(unsigned stage,double fs,std::size_t frames) {
-    if(stage>=4 || !inlineFinite(fs) || fs<100 || fs>1536000)
+    if(stage>=4 || !IsFinite(fs) || fs<100 || fs>1536000)
         throw std::invalid_argument("Invalid output coupling probe");
     OutputCoupling rc;std::vector<double> values(frames);
     for(std::size_t i=0;i<frames;++i)values[i]=rc.process(i==0?1.:0.,outputCouplingTau[stage],fs);
@@ -2789,10 +2782,10 @@ std::vector<double> outputCouplingImpulse(unsigned stage,double fs,std::size_t f
 std::vector<double> filterImpulse(double fs,double cutoff,double resonance,bool highPass,
                                  std::size_t frames,double amplitude,double sourceConductance,
                                  double referenceSourceConductance) {
-    if (!inlineFinite(fs) || fs < 100 || !inlineFinite(cutoff) || cutoff <= 0 ||
-        !inlineFinite(resonance) || !inlineFinite(amplitude) ||
-        !inlineFinite(sourceConductance) || sourceConductance<=0 || sourceConductance>1 ||
-        !inlineFinite(referenceSourceConductance) || referenceSourceConductance<=0 || referenceSourceConductance>1)
+    if (!IsFinite(fs) || fs < 100 || !IsFinite(cutoff) || cutoff <= 0 ||
+        !IsFinite(resonance) || !IsFinite(amplitude) ||
+        !IsFinite(sourceConductance) || sourceConductance<=0 || sourceConductance>1 ||
+        !IsFinite(referenceSourceConductance) || referenceSourceConductance<=0 || referenceSourceConductance>1)
         throw std::invalid_argument("Invalid filter probe input");
     OtaSvf filter;
     std::vector<double> result(frames);
@@ -2804,10 +2797,10 @@ std::vector<double> filterImpulse(double fs,double cutoff,double resonance,bool 
 
 std::vector<double> filterCascadeImpulse(double fs,double hpCutoff,double lpCutoff,
     double hpResonance,double lpResonance,unsigned branches,std::size_t frames,double amplitude,double drive) {
-    if (!inlineFinite(fs) || fs<100 || fs>1536000 ||
-        !inlineFinite(hpCutoff) || hpCutoff<=0 || !inlineFinite(lpCutoff) || lpCutoff<=0 ||
-        !inlineFinite(hpResonance) || !inlineFinite(lpResonance) ||
-        !inlineFinite(amplitude) || !inlineFinite(drive) || drive<.05 || drive>8 ||
+    if (!IsFinite(fs) || fs<100 || fs>1536000 ||
+        !IsFinite(hpCutoff) || hpCutoff<=0 || !IsFinite(lpCutoff) || lpCutoff<=0 ||
+        !IsFinite(hpResonance) || !IsFinite(lpResonance) ||
+        !IsFinite(amplitude) || !IsFinite(drive) || drive<.05 || drive>8 ||
         branches<2 || branches>4)
         throw std::invalid_argument("Invalid filter cascade probe input");
     FilterChain chain;
@@ -2820,7 +2813,7 @@ std::vector<double> filterCascadeImpulse(double fs,double hpCutoff,double lpCuto
 
 std::vector<double> envelopeTrace(double fs,const Patch& supplied,bool filter,
     std::size_t frames,const std::vector<EnvelopeGate>& gates) {
-    if (!inlineFinite(fs) || fs < 100 || fs > 1536000)
+    if (!IsFinite(fs) || fs < 100 || fs > 1536000)
         throw std::invalid_argument("Invalid envelope probe sample rate");
     for (std::size_t i=0; i<gates.size(); ++i)
         if (gates[i].frame>=frames || (i && gates[i].frame<gates[i-1].frame))
@@ -2851,8 +2844,8 @@ std::vector<double> envelopeTrace(double fs,const Patch& supplied,bool filter,
 
 std::vector<OscillatorFrame> oscillatorTrace(double fs,double frequency,
     const Patch& supplied,std::size_t frames,double initialPhase) {
-    if (!inlineFinite(fs) || fs<100 || fs>1536000 ||
-        !inlineFinite(frequency) || frequency<=0 || !inlineFinite(initialPhase))
+    if (!IsFinite(fs) || fs<100 || fs>1536000 ||
+        !IsFinite(frequency) || frequency<=0 || !IsFinite(initialPhase))
         throw std::invalid_argument("Invalid oscillator probe input");
     const Patch patch=validatePatch(supplied);
     Oscillator oscillator; oscillator.phase=wrap(initialPhase);
@@ -2860,7 +2853,7 @@ std::vector<OscillatorFrame> oscillatorTrace(double fs,double frequency,
     std::vector<OscillatorFrame> result(frames);
     double pwmPhase=0;
     for (auto& frame : result) {
-        const double pwm=sinTurn(pwmPhase+patch.pwmPhase);
+        const double pwm=SinTurns(pwmPhase+patch.pwmPhase);
         frame=oscillator.process(frequency,patch.pulseWidth+patch.pwmDepth*pwm,
             patch.resetMicroseconds*1e-6,fs,stiCoefficient);
         pwmPhase=wrap(pwmPhase+patch.pwmRate/fs);
@@ -2993,8 +2986,8 @@ Patch preset(const std::string& name) {
         // contribution once. See Docs/research/vcf-authenticity-2026-10-20.md.
         const double fhBus=loadedPresetPin(ideal[6],fhBusLoad,0);
         const double flBus=loadedPresetPin(ideal[8],flBusLoad,0);
-        p.hpCutoff=filterFrequencyFloor+gmHzAtMiddleC*fastExp2(leverOctavesPerVolt*fhBus);
-        p.lpCutoff=filterFrequencyFloor+gmHzAtMiddleC*fastExp2(leverOctavesPerVolt*flBus);
+        p.hpCutoff=filterFrequencyFloor+gmHzAtMiddleC*Exp2(leverOctavesPerVolt*fhBus);
+        p.lpCutoff=filterFrequencyFloor+gmHzAtMiddleC*Exp2(leverOctavesPerVolt*flBus);
         // Overall schematic: passive FH/FL buses feed each cutoff via 39k;
         // the shared EG uses 220k for HP and 47k for LP, so at the levers'
         // 1 oct/V the EG moves the cutoffs 39/220 and 39/47 octave per EG
@@ -3110,7 +3103,7 @@ bool getParameter(const Patch& patch, const char* key, double& value) noexcept {
     for (const auto& parameter : parameters) {
         if (stringsEqual(key,parameter.key)) {
             const double stored=patch.*(parameter.member);
-            value=inlineFinite(stored) ? parameterValue(parameter,stored) : Patch{}.*(parameter.member);
+            value=IsFinite(stored) ? parameterValue(parameter,stored) : Patch{}.*(parameter.member);
             return true;
         }
     }

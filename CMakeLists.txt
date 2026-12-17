@@ -58,6 +58,13 @@ if(CERES_ENABLE_SANITIZERS)
     add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
+if(NOT MSVC)
+    # The Rack toolchain never joins a multiply and an add into one rounding,
+    # and neither does this build, so a render is the same bits wherever it
+    # is built.
+    add_compile_options(-ffp-contract=off)
+endif()
+
 # The circuit engine: `ceres_native` (native ABI, with the research presets) and
 # `ceres_embedded` (the Rack adapter's ABI). The JUCE plug-in links the native
 # library as CeresDSP.
@@ -99,7 +106,8 @@ endif()
 add_library(CeresDSP ALIAS ceres_native)
 # The Rack Extension toolchain is C++17 and compiles Source/DSP/ceres.cpp with
 # CERES_EMBEDDED_TARGET. Compiling the shipping engine that way here, with the
-# warnings on and exceptions off, keeps it portable for the Rack adapter.
+# warnings on, builtins/exceptions/RTTI off, and Rack alignment/global checks
+# active, keeps it portable for the Rack adapter.
 if(NOT MSVC)
   add_library(CeresDSPCxx17 OBJECT Source/DSP/ceres.cpp)
   target_include_directories(CeresDSPCxx17 PRIVATE Source/DSP)
@@ -109,7 +117,16 @@ if(NOT MSVC)
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF)
-  target_compile_options(CeresDSPCxx17 PRIVATE -Wall -Wextra -Wpedantic -fno-exceptions)
+  target_compile_options(CeresDSPCxx17 PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -fno-builtin)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(CeresDSPCxx17 PRIVATE
+      -fnew-alignment=8 -fno-aligned-allocation -Wover-aligned
+      -Wglobal-constructors -Wexit-time-destructors)
+  endif()
+  if(CERES_ENABLE_SANITIZERS)
+    target_compile_options(CeresDSPCxx17 PRIVATE -fno-sanitize=all)
+  endif()
 endif()
 if(CERES_BUILD_TOOLS)
 add_executable(ceres_render Tools/render_main.cpp)
@@ -399,6 +416,41 @@ if(BUILD_TESTING)
     add_test(NAME Ceres.external_input_audio_parity COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/check_external_parity.py" "$<TARGET_FILE_DIR:ceres_native_external_parity>"
       --native "$<TARGET_FILE:ceres_native_external_parity>" --embedded "$<TARGET_FILE:ceres_embedded_external_parity>")
+  endif()
+
+  # The Rack's SDK refuses a global whose value is worked out when the module
+  # loads. GCC folds library calls on constants and hides them, so Clang
+  # checks -Wglobal-constructors -Wexit-time-destructors on CeresDSPCxx17 and
+  # audits the emitted object for zero load-time initializer sections.
+  if(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND Python3_Interpreter_FOUND)
+    add_test(NAME Ceres.NoLoadTimeGlobals
+      COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/External/ProtocodusDSP/Tools/check_freestanding_symbols.py"
+        --load-time-only --objects $<TARGET_OBJECTS:CeresDSPCxx17>
+      COMMAND_EXPAND_LISTS)
+    set_tests_properties(Ceres.NoLoadTimeGlobals PROPERTIES LABELS unit)
+  else()
+    if(CMAKE_GENERATOR_INSTANCE)
+      set(CERES_CLANG_HINTS
+        "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/x64/bin"
+        "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/bin")
+    endif()
+    find_program(CERES_CLANGXX NAMES clang++ HINTS ${CERES_CLANG_HINTS})
+    if(CERES_CLANGXX)
+      set(CERES_STL_MISMATCH "")
+      if(WIN32)
+        set(CERES_STL_MISMATCH -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+      endif()
+      add_test(NAME Ceres.NoLoadTimeGlobals
+        COMMAND ${CERES_CLANGXX} -std=c++17 -fsyntax-only -fno-builtin -fno-exceptions
+                -DCERES_EMBEDDED_TARGET=1
+                -Wall -Wextra -Wpedantic -Werror -Wglobal-constructors -Wexit-time-destructors
+                ${CERES_STL_MISMATCH}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/Source/DSP
+                -I${CMAKE_CURRENT_SOURCE_DIR}/External/ProtocodusDSP/Source
+                ${CMAKE_CURRENT_SOURCE_DIR}/Source/DSP/ceres.cpp)
+      set_tests_properties(Ceres.NoLoadTimeGlobals PROPERTIES LABELS unit)
+    endif()
   endif()
 
   foreach(target IN ITEMS ceres_configuration_tests ceres_noise_quality_tests ceres_oscillator_circuit_tests ceres_tests ceres_sound_path_tests
